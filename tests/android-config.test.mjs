@@ -31,6 +31,11 @@ test('Rust mobile entry registers the Android engine without the Windows updater
   assert.match(code, /#\[cfg\(not\(target_os = "android"\)\)\]\s*mod updater/)
 })
 
+test('Android setup explicitly avoids the removed legacy tools package', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/android.yml', import.meta.url), 'utf8')
+  assert.match(workflow, /uses: android-actions\/setup-android@v3\s+with:\s+packages: platform-tools/)
+})
+
 test('Android requires a modern API and never bundles Windows runtimes', () => {
   const mobile = readJson('../src-tauri/tauri.android.conf.json')
   assert.ok(mobile.bundle.android.minSdkVersion >= 26)
