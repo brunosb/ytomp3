@@ -2,3 +2,14 @@ node_modules
 dist
 src-tauri/target
 src-tauri/bin/yt-dlp.exe
+src-tauri/bin/ffmpeg.exe
+src-tauri/gen
+.gradle
+*.apk
+*.aab
+*.jks
+*.keystore
+local.properties
+__pycache__/
+*.pyc
+.DS_Store

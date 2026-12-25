@@ -26,24 +26,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
-    "icon": [
-      "icons/icon.ico"
-    ],
-    "windows": {
-      "nsis": {
-        "template": "nsis/installer.nsi",
-        "installMode": "currentUser",
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico"
-      }
-    },
-    "resources": [
-      "bin/yt-dlp.exe",
-      "bin/ffmpeg.exe",
-      "icons/icon.ico"
-    ]
+    "icon": ["icons/android/mipmap-xxxhdpi/ic_launcher.png"]
   }
 }

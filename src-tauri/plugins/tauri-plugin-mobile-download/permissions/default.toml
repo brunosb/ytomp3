@@ -1,0 +1,8 @@
+[default]
+description = "Choose a SAF folder, start a user-requested Android MP3 job and read its status."
+permissions = [
+    "allow-get-download-folder",
+    "allow-choose-download-folder",
+    "allow-download-mp3",
+    "allow-get-download-status",
+]

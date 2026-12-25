@@ -1,0 +1,14 @@
+{
+  "identifier": "android",
+  "description": "Only the local Android download engine",
+  "platforms": [
+    "android"
+  ],
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "mobile-download:default"
+  ]
+}
