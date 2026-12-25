@@ -36,6 +36,11 @@ test('Android setup explicitly avoids the removed legacy tools package', () => {
   assert.match(workflow, /uses: android-actions\/setup-android@v3\s+with:\s+packages: platform-tools/)
 })
 
+test('generated Gradle host can invoke the conventional npm tauri entrypoint', () => {
+  const pkg = readJson('../package.json')
+  assert.equal(pkg.scripts.tauri, 'tauri')
+})
+
 test('Android requires a modern API and never bundles Windows runtimes', () => {
   const mobile = readJson('../src-tauri/tauri.android.conf.json')
   assert.ok(mobile.bundle.android.minSdkVersion >= 26)
