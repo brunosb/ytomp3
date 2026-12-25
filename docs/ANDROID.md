@@ -59,4 +59,8 @@ Os testes de contrato cobrem roteamento, validação de URL, destino, cancelamen
 
 Antes de considerar a versão pronta para distribuição, validar em aparelho real: MP3 reproduzível de conteúdo próprio/autorizado, pasta persistente após reabertura, tela bloqueada, rede interrompida, falta de espaço, revogação do acesso à pasta e encerramento do processo pelo sistema. A compatibilidade do extrator com o YouTube exige manutenção independente da interface.
 
+### Limite conhecido: aparelhos com páginas de 16 KB
+
+A verificação do APK exige alinhamento de 16 KB nos executáveis ARM64 principais, incluindo a biblioteca Rust. Entretanto, a inspeção dos arquivos internos do FFmpeg 0.18.1 encontrou cinco bibliotecas WebP ainda alinhadas a 4 KB (`libsharpyuv`, `libwebpdecoder`, `libwebp`, `libwebpdemux`, `libwebpmux`). A compatibilidade completa com aparelhos de 16 KB permanece pendente e não é garantida por este APK de teste. Corrigir essas bibliotecas de terceiros e validar no aparelho é uma etapa adicional; o alinhamento da biblioteca Rust, sozinho, não resolve essa dependência.
+
 O workflow Windows original continua separado e sem mudança no comportamento de publicação da `main`. A nova CI compila também o instalador em branches/PRs para detectar regressões, sem publicar releases desse build.

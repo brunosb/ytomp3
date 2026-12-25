@@ -41,6 +41,14 @@ test('generated Gradle host can invoke the conventional npm tauri entrypoint', (
   assert.equal(pkg.scripts.tauri, 'tauri')
 })
 
+test('ARM64 Android linker supports 16 KiB pages without changing Windows linking', () => {
+  const build = readFileSync(new URL('../src-tauri/build.rs', import.meta.url), 'utf8')
+  assert.match(build, /CARGO_CFG_TARGET_OS/)
+  assert.match(build, /CARGO_CFG_TARGET_ARCH/)
+  assert.match(build, /max-page-size=16384/)
+  assert.match(build, /common-page-size=16384/)
+})
+
 test('Android requires a modern API and never bundles Windows runtimes', () => {
   const mobile = readJson('../src-tauri/tauri.android.conf.json')
   assert.ok(mobile.bundle.android.minSdkVersion >= 26)

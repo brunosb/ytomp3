@@ -13,15 +13,18 @@ ENTRIES = ['AndroidManifest.xml'] + ['lib/arm64-v8a/' + name for name in LIBRARI
 
 
 class ApkPackagingTests(unittest.TestCase):
-    def inspect(self, entries=None, machine=183):
+    def inspect(self, entries=None, machine=183, alignment=16384):
         spec = importlib.util.spec_from_file_location('verify_apk', ROOT / 'scripts' / 'verify-apk.py')
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         # Tiny explicit test fixtures, never a deliverable APK or runtime binary.
-        elf = bytearray(64)
+        elf = bytearray(120)
         elf[:6] = b'\x7fELF\x02\x01'
         struct.pack_into('<H', elf, 18, machine)
+        struct.pack_into('<Q', elf, 32, 64)
+        struct.pack_into('<HH', elf, 54, 56, 1)
+        struct.pack_into('<IIQQQQQQ', elf, 64, 1, 5, 0, 0, 0, 120, 120, alignment)
         nested = io.BytesIO()
         with zipfile.ZipFile(nested, 'w') as archive:
             archive.writestr('fixture-only.txt', b'test data')
@@ -49,6 +52,10 @@ class ApkPackagingTests(unittest.TestCase):
     def test_rejects_non_arm64_elf_despite_matching_filename(self):
         with self.assertRaisesRegex(ValueError, 'ELF|ARM64'):
             self.inspect(machine=62)
+
+    def test_rejects_4k_only_native_libraries_on_16k_devices(self):
+        with self.assertRaisesRegex(ValueError, '16 KiB'):
+            self.inspect(alignment=4096)
 
     def test_requires_exact_runtime_names_including_embedded_archives(self):
         names = [name for name in ENTRIES if not name.endswith('/libpython.so')]
