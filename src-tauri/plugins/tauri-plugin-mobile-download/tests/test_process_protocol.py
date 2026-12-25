@@ -14,6 +14,20 @@ import sys
 import tempfile
 import time
 import unittest
+import threading
+
+
+def wait_for_pid_file(path, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            text = path.read_text().strip()
+        except FileNotFoundError:
+            text = ''
+        if text.isdecimal() and int(text) > 1:
+            return int(text)
+        time.sleep(.01)
+    raise TimeoutError(f'PID contents not ready: {path.name}')
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'android/src/main/java/com/bruno/ytomp3/download/ProcessGroupRunner.kt'
@@ -56,14 +70,7 @@ class ProcessProtocol(unittest.TestCase):
                 process.wait(timeout=3)
             process.stdout.close()
         self.addCleanup(cleanup)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if pidfile.exists() and pidfile.read_text().strip():
-                pgid = int(pidfile.read_text())
-                break
-            time.sleep(.01)
-        self.assertIsNotNone(pgid, 'PID handshake timed out')
-        assert pgid is not None
+        pgid = wait_for_pid_file(pidfile)
         self.assertEqual(pgid, os.getpgid(pgid))
         self.assertNotEqual(os.getpgrp(), pgid)
         return process, pgid
@@ -97,6 +104,19 @@ class ProcessProtocol(unittest.TestCase):
                     return
                 time.sleep(.01)
         self.assertFalse(self.exists(pgid), 'group still exists; cleanup/release must stay blocked')
+
+    def test_pid_handshake_waits_for_content_not_just_file_creation(self):
+        ready = self.directory / 'delayed.pid'
+        ready.touch()
+        def write_pid():
+            time.sleep(.05)
+            ready.write_text(str(os.getpid()))
+        writer = threading.Thread(target=write_pid)
+        writer.start()
+        try:
+            self.assertEqual(wait_for_pid_file(ready), os.getpid())
+        finally:
+            writer.join(timeout=2)
 
     def test_cancel_before_go_never_executes_payload(self):
         marker = self.directory / 'executed'
@@ -132,11 +152,7 @@ class ProcessProtocol(unittest.TestCase):
         assert process.stdin is not None and process.stdout is not None
         process.stdin.write(b'GO\n')
         process.stdin.flush()
-        deadline = time.monotonic() + 3
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
-        self.assertTrue(ready.exists(), 'grandchild was not spawned')
-        grandchild = int(ready.read_text())
+        grandchild = wait_for_pid_file(ready)
         self.assertEqual(pgid, os.getpgid(grandchild))
         # Reproduce the reviewed parent-only cancellation defect as a negative control.
         process.kill()
