@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+
+test('Android CI retains only public verification diagnostics independently of release approval', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/android.yml', import.meta.url), 'utf8')
+  assert.match(workflow, /--diagnostics android-diagnostics\/public-verification\.json/)
+  assert.match(workflow, /- uses: actions\/upload-artifact@v4\n        if: always\(\)\n        with:\n          name: Android-public-verification-diagnostics\n          path: android-diagnostics\/public-verification\.json/)
+  const diagnosticUpload = workflow.split('name: Android-public-verification-diagnostics')[1]?.split('      - ')[0]
+  assert.doesNotMatch(diagnosticUpload ?? '', /\.apk|verified-android|keystore|signing-\*/)
+})
 
 test('Android host extracts bundled executables and configuration is idempotent', async () => {
   const { configureAndroidHost } = await import('../scripts/prepare-android.mjs')

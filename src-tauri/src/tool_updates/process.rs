@@ -189,7 +189,16 @@ impl ProcessOwner {
             // job is already empty. Never "repair" this by trusting an empty list.
             let known = self.members.len() + self.assigned as usize;
             if info.TotalProcesses as usize != known {
-                return Err("O grupo contém processos sem confirmação individual de encerramento.".into());
+                // Diagnostic only: a second numeric snapshot cannot repair the
+                // missing lifetime identity or change this fail-closed result.
+                // Never log executable paths, argv, environment or captured output.
+                let current_ids = self.job.process_ids();
+                let retained_ids: Vec<_> = self.members.keys().copied().collect();
+                return Err(format!("O grupo contém processos sem confirmação individual de encerramento. \
+                    [job-coverage total={} active={} limit_terminated={} retained={} direct_assigned={} \
+                    direct_pid={} retained_ids={retained_ids:?} current_ids={current_ids:?}]",
+                    info.TotalProcesses, info.ActiveProcesses, info.TotalTerminatedProcesses,
+                    self.members.len(), self.assigned, self.child.id()));
             }
             Ok(info.ActiveProcesses == 0)
         }

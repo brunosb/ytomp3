@@ -288,11 +288,32 @@ fn lease_serializes_separate_application_processes() {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--ignored", "--exact", "tool_updates::tests::lease_child_fixture", "--nocapture"])
             .env("YTOMP3_TEST_LEASE_ROOT", dir.path());
-        let result = process::run(&mut command, Duration::from_secs(10), 65536).unwrap();
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        // Independent application, not a downloaded runtime component. Like the
+        // fault-test outer supervisor, this only waits for the OS-lock contender;
+        // it must not snapshot/poison the parent application's component leases.
+        // The fixture executes no components and launches no child applications.
+        use std::process::Stdio;
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit())
+            .spawn().unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() { break status; }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                let cleanup = Instant::now();
+                while child.try_wait().unwrap().is_none() && cleanup.elapsed() < Duration::from_secs(2) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                panic!("lease test application exceeded its deadline");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success(), "lease test application failed: {status}");
         fs::read_to_string(dir.path().join("child-outcome")).unwrap()
     };
     assert_eq!(run_child(), "blocked");
+    owner.check().unwrap(); // A contender must not quarantine the owning application.
     drop(owner);
     assert_eq!(run_child(), "acquired");
+    assert!(Lease::acquire(dir.path(), Duration::ZERO).is_ok());
 }

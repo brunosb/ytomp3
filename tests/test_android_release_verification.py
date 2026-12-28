@@ -50,6 +50,33 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.module.verify_signature(bad, FINGERPRINT)
 
+    def test_sdk_qualified_v31_certificates_require_one_identical_pinned_identity(self):
+        # Synthetic SDK-output fixture, NOT observed CI stdout. AOSP ApkSignerTool.java
+        # https://android.googlesource.com/platform/tools/apksig/+/refs/heads/main/
+        # src/apksigner/java/com/android/apksigner/ApkSignerTool.java, lines 649-677 prints
+        # SDK-qualified V3.1 and V3 certificates instead of the legacy Signer #1 label.
+        qualified = SIGNATURE.replace('Signer #1', 'Signer (minSdkVersion=33, maxSdkVersion=2147483647)')
+        qualified = qualified.replace('Number of signers:', 'Verified using v3.1 scheme (APK Signature Scheme v3.1): true\nNumber of signers:')
+        qualified += f'Signer (minSdkVersion=28, maxSdkVersion=32) certificate SHA-256 digest: {FINGERPRINT}\n'
+        self.assertEqual(self.module.verify_signature(qualified, FINGERPRINT), FINGERPRINT)
+        development = qualified.replace('minSdkVersion=33,', 'minSdkVersion=33 (dev release=true),')
+        self.assertEqual(self.module.verify_signature(development, FINGERPRINT), FINGERPRINT)
+        many_ranges = qualified + (f'Signer (minSdkVersion=28, maxSdkVersion=32) certificate SHA-256 digest: {FINGERPRINT}\n' * 40)
+        with self.assertRaisesRegex(ValueError, 'pinned release identity'):
+            self.module.verify_signature(many_ranges + f'Signer (minSdkVersion=28, maxSdkVersion=32) certificate SHA-256 digest: {"cd" * 32}\n', FINGERPRINT)
+        for bad in [qualified.replace(FINGERPRINT, 'cd' * 32, 1),
+                    qualified.replace('Number of signers: 1', 'Number of signers: 2'),
+                    qualified + 'Number of signers: 2\n',
+                    qualified + f'Signer #2 certificate SHA-256 digest: {FINGERPRINT}\n',
+                    qualified.replace('minSdkVersion=28', 'minSdkVersion=34'),
+                    qualified.replace('Signer (minSdkVersion=28', 'Signer (unknown=28'),
+                    qualified.replace('true', 'false'),
+                    qualified.replace(FINGERPRINT, 'bad', 1),
+                    qualified.replace('Signer (minSdkVersion=', 'Source Stamp Signer (minSdkVersion=')]:
+            with self.subTest(output=bad):
+                with self.assertRaises(ValueError):
+                    self.module.verify_signature(bad, FINGERPRINT)
+
     def test_manifest_requires_release_identity_version_and_non_debuggable_application(self):
         result = self.module.verify_manifest(BADGING, 'com.bruno.ytomp3', '0.1.3', 1003)
         self.assertFalse(result['debuggable'])
@@ -107,6 +134,36 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
                                                     'com.bruno.ytomp3', '0.1.3', 1003)
                 self.assertFalse(self.output.exists())
 
+    def test_pin_failure_retains_bounded_public_sdk_diagnostics_but_no_release_output(self):
+        diagnostics = self.root / 'diagnostics/public-verification.json'
+        unknown = f'Signer (future-label) certificate SHA-256 digest: {FINGERPRINT}\n'
+        signature = SIGNATURE.replace(FINGERPRINT, 'cd' * 32)
+        signature += 'Signer #1 certificate DN: NEVER-PRINT-THIS-PASSWORD\n' + unknown * 100
+        signature += 'environment=NEVER-PRINT-THIS-PASSWORD\n'
+        signature += f'Signer #{"9" * 20000} certificate SHA-256 digest: {FINGERPRINT}\n'
+        with patch.object(self.module, 'inspect_apk', return_value={'sha256': 'a' * 64}), \
+             patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, signature, ''),
+                                                                    subprocess.CompletedProcess([], 0, BADGING, '')]) as run:
+            with self.assertRaisesRegex(ValueError, 'pinned release identity'):
+                self.module.verify_release(self.apks, self.pin, self.root, self.output, self.commit,
+                                           'com.bruno.ytomp3', '0.1.3', 1003, diagnostics=diagnostics)
+        report_text = diagnostics.read_text()
+        report = json.loads(report_text)
+        self.assertEqual(report['classification'], 'PUBLIC-DIAGNOSTIC-NOT-RELEASE-APPROVAL')
+        self.assertEqual(report['expected_certificate_sha256'], FINGERPRINT)
+        self.assertEqual(report['apksigner']['certificate_sha256'][0], 'cd' * 32)
+        self.assertIn('Signer #1', report['apksigner']['signer_labels'])
+        self.assertEqual(report['apksigner']['unrecognized_certificate_labels'], 101)
+        self.assertEqual(report['apksigner']['returncode'], 0)
+        self.assertEqual(report['aapt']['package_id'], 'com.bruno.ytomp3')
+        self.assertFalse(report['aapt']['debuggable'])
+        self.assertLess(len(report_text), 16384)
+        self.assertNotIn('NEVER-PRINT', report_text)
+        self.assertNotIn('certificate DN', report_text)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(run.call_count, 2)  # Manifest is inspected even on a pin mismatch.
+        self.assertTrue(all(call.kwargs['timeout'] == 60 for call in run.call_args_list))
+
     def test_semver_version_code_is_monotonic_for_future_signed_updates(self):
         self.assertEqual(self.module.version_code('0.1.3'), 1003)
         self.assertGreater(self.module.version_code('0.1.3'), self.module.version_code('0.1.2'))
@@ -139,6 +196,26 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
                 self.module.verify_release(self.apks, self.pin, self.root, self.output, self.commit,
                                             'com.bruno.ytomp3', '0.1.3', 1003)
         self.assertFalse(self.output.exists())
+
+    def test_sdk_failures_still_record_public_diagnostics_and_never_stage_release(self):
+        failures = [subprocess.CalledProcessError(1, ['apksigner'], output=SIGNATURE,
+                                                 stderr='NEVER-PRINT-THIS-PASSWORD'),
+                    subprocess.TimeoutExpired(['apksigner'], 60, output=b'NEVER-PRINT-THIS-PASSWORD'),
+                    FileNotFoundError('NEVER-PRINT-THIS-PASSWORD')]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                diagnostics = self.root / 'diagnostics/public-verification.json'
+                with patch.object(self.module, 'inspect_apk', return_value={'sha256': 'a' * 64}), \
+                     patch.object(self.module.subprocess, 'run', side_effect=[failure, subprocess.CompletedProcess([], 0, BADGING, '')]):
+                    with self.assertRaises(type(failure)):
+                        self.module.verify_release(self.apks, self.pin, self.root, self.output, self.commit,
+                                                   'com.bruno.ytomp3', '0.1.3', 1003, diagnostics=diagnostics)
+                text = diagnostics.read_text()
+                report = json.loads(text)
+                self.assertIn(report['apksigner']['returncode'], [1, None])
+                self.assertEqual(report['aapt']['returncode'], 0)
+                self.assertNotIn('NEVER-PRINT', text)
+                self.assertFalse(self.output.exists())
 
     def test_debug_unsigned_ambiguous_or_missing_apks_never_reach_verification(self):
         for name in ['app-debug.apk', 'app-release-unsigned.apk', 'app.apk']:

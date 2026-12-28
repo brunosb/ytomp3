@@ -117,6 +117,29 @@ class DesktopUpdaterGuards(unittest.TestCase):
             self.assertIn("fn " + test + "(", source)
         self.assertIn('std::env::var_os("CI").is_none()', source)
 
+    def test_independent_lease_application_does_not_claim_component_tree_ownership(self):
+        source = (ROOT / "src-tauri/src/tool_updates/tests.rs").read_text()
+        test = source.split("fn lease_serializes_separate_application_processes()", 1)[1]
+        self.assertNotIn("process::run(", test,
+                         "an independent OS-lock contender is not a runtime component")
+        self.assertIn(".spawn()", test)
+        self.assertIn("child.try_wait()", test)
+        self.assertIn("child.kill()", test)
+        self.assertIn("start.elapsed() >= Duration::from_secs(10)", test)
+        self.assertIn('assert_eq!(run_child(), "blocked")', test)
+        self.assertIn('assert_eq!(run_child(), "acquired")', test)
+        self.assertIn("owner.check().unwrap()", test)
+
+    def test_lifetime_mismatch_keeps_fail_closed_barrier_and_numeric_evidence(self):
+        source = (ROOT / "src-tauri/src/tool_updates/process.rs").read_text()
+        barrier = source.split("fn tree_empty(", 1)[1].split("fn confirm_exit(", 1)[0]
+        self.assertIn("info.TotalProcesses as usize != known", barrier)
+        self.assertIn("return Err(format!(", barrier)
+        for field in ["total=", "active=", "limit_terminated=", "retained=",
+                      "direct_assigned=", "direct_pid=", "retained_ids=", "current_ids="]:
+            self.assertIn(field, barrier)
+        self.assertIn("self.job.process_ids()", barrier)
+
     def test_desktop_only_dependency_versions_preserve_tauri_and_reqwest_lines(self):
         data = tomllib.loads((ROOT / "src-tauri/Cargo.toml").read_text())
         dependencies = data["target"]['cfg(not(target_os = "android"))']["dependencies"]

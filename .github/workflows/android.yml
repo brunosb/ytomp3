@@ -102,6 +102,14 @@ jobs:
         run: >-
           python3 scripts/verify-android-release.py src-tauri/gen/android/app/build/outputs/apk
           --output verified-android --commit "$GITHUB_SHA"
+          --diagnostics android-diagnostics/public-verification.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Android-public-verification-diagnostics
+          path: android-diagnostics/public-verification.json
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: YToMP3-Android-ARM64-release
