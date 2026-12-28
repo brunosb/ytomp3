@@ -113,6 +113,12 @@ jobs:
           python3 scripts/verify-android-release.py src-tauri/gen/android/app/build/outputs/apk
           --output verified-android --commit "$GITHUB_SHA"
           --diagnostics android-diagnostics/public-verification.json
+      - name: Verify public ZIP extra-field constructors in the minified release APK
+        id: zip-extra-fields
+        run: >-
+          python3 scripts/verify-zip-extra-field-constructors.py
+          --apk verified-android/YToMP3-Android-arm64.apk
+          --mapping src-tauri/gen/android/app/build/outputs/mapping/release/mapping.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -121,6 +127,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: success() && steps.zip-extra-fields.outcome == 'success'
         with:
           name: YToMP3-Android-ARM64-release
           path: verified-android/*
@@ -134,6 +141,10 @@ jobs:
             src-tauri/Cargo.lock
             src-tauri/gen/android/**/build/test-results/**/*.xml
             src-tauri/plugins/**/build/test-results/**/*.xml
+            src-tauri/gen/android/app/build/outputs/mapping/release/mapping.txt
+            src-tauri/gen/android/app/build/outputs/mapping/release/seeds.txt
+            src-tauri/gen/android/app/build/outputs/mapping/release/configuration.txt
+            src-tauri/gen/android/app/build/outputs/mapping/release/usage.txt
           retention-days: 7
 
   windows-regression:

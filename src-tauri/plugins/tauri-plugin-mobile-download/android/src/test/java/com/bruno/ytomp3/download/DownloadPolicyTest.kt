@@ -21,6 +21,13 @@ class DownloadPolicyTest {
         ).forEach { assertEquals("https://www.youtube.com/watch?v=$id", DownloadPolicy.videoUrl(it)) }
     }
 
+    @Test fun reportedShortUrlDropsShareTrackingWithoutNetworkAccess() {
+        assertEquals(
+            "https://www.youtube.com/watch?v=VZrrnveqnXM",
+            DownloadPolicy.videoUrl("https://youtu.be/VZrrnveqnXM?is=KlTEJOAbX2XgC8ss")
+        )
+    }
+
     @Test fun rejectsSpoofingAndNonVideoUrls() {
         listOf(
             "file:///etc/passwd", "ftp://youtube.com/watch?v=$id",

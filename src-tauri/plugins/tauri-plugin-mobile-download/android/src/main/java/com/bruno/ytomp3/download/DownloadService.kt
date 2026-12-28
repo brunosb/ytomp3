@@ -81,18 +81,24 @@ class DownloadService : Service() {
     }
 
     private fun runJob(id: String, rawUrl: String, folder: String, startId: Int) {
-        var stage = "Initialization"
+        var stage = "URL validation"
+        var initializing = true
         var success = false
         var updateResult = RuntimeUpdateResult(null)
         val engine = AndroidEngine.runner()
         try {
             val url = DownloadPolicy.videoUrl(rawUrl)
+            stage = "Folder access"
             val tree = SafStorage.selectedTree(this, folder)
+            stage = "Private cache"
             val directory = JobStore.directory(this, id)
             check(directory.mkdirs()) { "Could not create private download cache." }
             SafStorage.checkRunning(stopped)
+            stage = "Python/yt-dlp initialization"
             YoutubeDL.init(applicationContext)
+            stage = "FFmpeg initialization"
             FFmpeg.init(applicationContext)
+            initializing = false
             stage = "yt-dlp update"
             val updater = TransactionalRuntimeUpdater(
                 AndroidRuntimeTransaction(applicationContext, directory, engine, stopped), stopped)
@@ -127,6 +133,7 @@ class DownloadService : Service() {
             val message = if (!engine.safeToClean)
                 "Engine termination could not be confirmed. Cache retained; new downloads blocked. Force-stop the app in Android settings before restarting."
                 else if (stopped.get() || error is InterruptedException) stopReason
+                else if (initializing) "$stage failed: ${BootstrapFailure.describe(error)}"
                 else "$stage failed: ${(error.message ?: error.javaClass.simpleName).filter { !it.isISOControl() }.take(1000)}"
             // Catch linkage/initialization failures as well as extractor, network and provider errors.
             try { JobStore.finish(this, id, false, updateResult.message(message)) } catch (_: Exception) { }
