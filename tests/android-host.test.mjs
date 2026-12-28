@@ -22,16 +22,22 @@ test('post-R8 ZIP constructor acceptance checks the exact verified APK before an
   assert.ok(gate > build && gate > junit && gate > signature && gate < upload)
   assert.match(steps[gate], /id: zip-extra-fields/)
   assert.match(steps[gate], /--apk verified-android\/YToMP3-Android-arm64\.apk/)
-  assert.match(steps[gate], /--mapping src-tauri\/gen\/android\/app\/build\/outputs\/mapping\/release\/mapping\.txt/)
+  assert.match(steps[gate], /--mapping src-tauri\/gen\/android\/app\/build\/outputs\/mapping\s*$/)
   assert.doesNotMatch(steps[gate], /if:|continue-on-error|\|\| true|testDebug/)
   assert.match(steps[upload], /if: success\(\) && steps\.zip-extra-fields\.outcome == 'success'/)
   assert.match(steps[upload], /path: verified-android\/\*/)
   const evidence = steps.find(step => step.includes('name: Android-build-evidence'))
   assert.match(evidence, /if: always\(\)/)
-  for (const file of ['mapping.txt', 'seeds.txt', 'configuration.txt', 'usage.txt']) {
-    assert.ok(evidence.includes('src-tauri/gen/android/app/build/outputs/mapping/release/' + file))
-  }
-  assert.doesNotMatch(evidence, /\.apk|keystore|\.log|env|outputs\/mapping\/release\/\*/)
+  const mappingPrefix = 'src-tauri/gen/android/app/build/outputs/mapping/'
+  const mappingReports = evidence.split('\n').map(line => line.trim()).filter(line => line.startsWith(mappingPrefix))
+  assert.deepEqual(mappingReports, ['mapping.txt', 'seeds.txt', 'configuration.txt', 'usage.txt']
+    .map(file => mappingPrefix + '**/' + file))
+  assert.doesNotMatch(evidence, /\.apk|keystore|\.log|env/)
+  const evidencePaths = evidence.split('path: |\n')[1].split('          retention-days:')[0]
+    .trim().split('\n').map(line => line.trim())
+  assert.deepEqual(evidencePaths, ['src-tauri/Cargo.lock',
+    'src-tauri/gen/android/**/build/test-results/**/*.xml',
+    'src-tauri/plugins/**/build/test-results/**/*.xml', ...mappingReports])
 })
 
 test('Android host extracts bundled executables and configuration is idempotent', async () => {

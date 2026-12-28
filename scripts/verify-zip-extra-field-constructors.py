@@ -1,6 +1,7 @@
 """Post-R8 APK gate for the Commons Compress 1.12 reflective ZIP registry (stdlib only)."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import struct
@@ -24,7 +25,38 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def selected_mapping(path):
+    """Accept a file or one real mapping.txt within four levels of the supplied root."""
+    path = path.absolute()
+    require('..' not in path.parts, 'mapping path must not traverse outside root')
+    require(not any(p.is_symlink() for p in (path, *path.parents)), 'mapping symlink rejected')
+    if path.is_file():
+        return path
+    require(path.is_dir(), 'mapping path must be a regular file or directory')
+    root = path.resolve()
+    pending, matches, entries = [(root, 0)], [], 0
+    while pending:
+        directory, depth = pending.pop()
+        with os.scandir(directory) as children:
+            for child in children:
+                entries += 1
+                require(entries <= 4096, 'mapping discovery entry count outside bound')
+                require(not child.is_symlink(), 'mapping symlink rejected')
+                candidate = Path(child.path)
+                require(candidate.resolve().is_relative_to(root), 'mapping path outside root')
+                if child.is_dir(follow_symlinks=False):
+                    require(depth < 3, 'mapping discovery depth outside bound')
+                    pending.append((candidate, depth + 1))
+                elif child.name == 'mapping.txt':
+                    require(child.is_file(follow_symlinks=False), 'mapping must be a regular file')
+                    matches.append(candidate)
+                    require(len(matches) <= 1, 'expected exactly one mapping.txt under mapping root')
+    require(len(matches) == 1, 'expected exactly one mapping.txt under mapping root')
+    return matches[0]
+
+
 def read_mapping(path):
+    path = selected_mapping(path)
     require(0 < path.stat().st_size <= 32 * 1024 * 1024, 'mapping size outside bound')
     text = path.read_text(encoding='utf8')
     require(text.endswith('\n'), 'truncated mapping')
@@ -179,7 +211,8 @@ def verify(apk, mapping):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apk', required=True, type=Path)
-    parser.add_argument('--mapping', required=True, type=Path, help='actual R8 outputs/mapping/release/mapping.txt')
+    parser.add_argument('--mapping', required=True, type=Path,
+                        help='actual R8 mapping file or outputs/mapping root containing exactly one mapping.txt')
     args = parser.parse_args()
     try:
         targets = verify(args.apk, args.mapping)

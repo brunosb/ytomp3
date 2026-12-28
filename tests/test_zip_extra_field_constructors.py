@@ -75,15 +75,16 @@ def dex_fixture(names, flags=0x10001, omit=None, class_flags=1):
 
 
 class ZipExtraFieldsTests(unittest.TestCase):
-    def invoke(self, dex=None, mapping=None, apk_path=None):
+    def invoke(self, dex=None, mapping=None, apk_path=None, mapping_path=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             if apk_path is None:
                 apk_path = root / 'release.apk'
                 with zipfile.ZipFile(apk_path, 'w') as archive:
                     archive.writestr('classes.dex', dex if dex is not None else dex_fixture(self.renamed))
-            mapping_path = root / 'mapping.txt'
-            mapping_path.write_text(mapping if mapping is not None else self.mapping)
+            if mapping_path is None:
+                mapping_path = root / 'mapping.txt'
+                mapping_path.write_text(mapping if mapping is not None else self.mapping)
             return subprocess.run([sys.executable, str(SCRIPT), '--apk', str(apk_path),
                                    '--mapping', str(mapping_path)], capture_output=True, text=True)
 
@@ -98,6 +99,90 @@ class ZipExtraFieldsTests(unittest.TestCase):
         for source in TARGETS:
             self.assertIn(source, result.stdout)
 
+
+    def test_mapping_root_selects_exactly_one_generated_variant_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'outputs/mapping'
+            root.mkdir(parents=True)
+            missing = self.invoke(mapping_path=root)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('exactly one mapping.txt', missing.stderr)
+            for variant in ('universalRelease', 'arm64Release'):
+                with self.subTest(variant=variant):
+                    mapping = root / variant / 'mapping.txt'
+                    mapping.parent.mkdir()
+                    mapping.write_text(self.mapping)
+                    (mapping.parent / 'seeds.txt').write_text('not a mapping\n')
+                    result = self.invoke(mapping_path=root)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('13/13', result.stdout)
+                    second = root / 'otherRelease/mapping.txt'
+                    second.parent.mkdir()
+                    second.write_text(self.mapping)
+                    ambiguous = self.invoke(mapping_path=root)
+                    self.assertNotEqual(ambiguous.returncode, 0)
+                    self.assertIn('exactly one mapping.txt', ambiguous.stderr)
+                    second.unlink()
+                    second.parent.rmdir()
+                    mapping.unlink()
+
+    def test_mapping_discovery_rejects_symlinks_in_files_directories_and_ancestors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            outside = base / 'outside'
+            outside.mkdir()
+            (outside / 'mapping.txt').write_text(self.mapping)
+            root = base / 'mapping'
+            root.mkdir()
+            link = root / 'mapping.txt'
+            link.symlink_to(outside / 'mapping.txt')
+            for path in (link, root):
+                result = self.invoke(mapping_path=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('symlink', result.stderr)
+            link.unlink()
+            link = root / 'variant'
+            link.symlink_to(outside, target_is_directory=True)
+            for path in (root, link, link / 'mapping.txt'):
+                result = self.invoke(mapping_path=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('symlink', result.stderr)
+
+    def test_mapping_discovery_is_depth_and_entry_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mapping = root / 'one/two/three/mapping.txt'
+            mapping.parent.mkdir(parents=True)
+            mapping.write_text(self.mapping)
+            result = self.invoke(mapping_path=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mapping.unlink()
+            deep = mapping.parent / 'four'
+            deep.mkdir()
+            (deep / 'mapping.txt').write_text(self.mapping)
+            result = self.invoke(mapping_path=root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('depth outside bound', result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'mapping.txt').write_text(self.mapping)
+            for i in range(4096):
+                (root / f'ignored-{i}.txt').touch()
+            result = self.invoke(mapping_path=root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('entry count outside bound', result.stderr)
+
+    def test_mapping_size_bound_applies_to_direct_and_discovered_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mapping = root / 'mapping.txt'
+            for size in (0, 32 * 1024 * 1024 + 1):
+                with mapping.open('wb') as stream:
+                    stream.truncate(size)
+                for path in (mapping, root):
+                    result = self.invoke(mapping_path=path)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('mapping size outside bound', result.stderr)
 
     def test_missing_or_private_constructor_fails_even_with_other_public_constructors(self):
         for data in (dex_fixture(self.renamed, omit='Lfixture/F0;'),

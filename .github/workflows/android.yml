@@ -118,7 +118,7 @@ jobs:
         run: >-
           python3 scripts/verify-zip-extra-field-constructors.py
           --apk verified-android/YToMP3-Android-arm64.apk
-          --mapping src-tauri/gen/android/app/build/outputs/mapping/release/mapping.txt
+          --mapping src-tauri/gen/android/app/build/outputs/mapping
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -141,10 +141,10 @@ jobs:
             src-tauri/Cargo.lock
             src-tauri/gen/android/**/build/test-results/**/*.xml
             src-tauri/plugins/**/build/test-results/**/*.xml
-            src-tauri/gen/android/app/build/outputs/mapping/release/mapping.txt
-            src-tauri/gen/android/app/build/outputs/mapping/release/seeds.txt
-            src-tauri/gen/android/app/build/outputs/mapping/release/configuration.txt
-            src-tauri/gen/android/app/build/outputs/mapping/release/usage.txt
+            src-tauri/gen/android/app/build/outputs/mapping/**/mapping.txt
+            src-tauri/gen/android/app/build/outputs/mapping/**/seeds.txt
+            src-tauri/gen/android/app/build/outputs/mapping/**/configuration.txt
+            src-tauri/gen/android/app/build/outputs/mapping/**/usage.txt
           retention-days: 7
 
   windows-regression:
