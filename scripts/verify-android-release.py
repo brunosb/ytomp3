@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_PIN = ROOT / 'src-tauri/android-signing-certificate.json'
@@ -19,6 +20,11 @@ assert spec is not None and spec.loader is not None
 packaging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packaging)
 inspect_apk = packaging.inspect_apk
+
+spec = importlib.util.spec_from_file_location('apk_signing_certificates', ROOT / 'scripts/apk-signing-certificates.py')
+assert spec is not None and spec.loader is not None
+certificates = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(certificates)
 
 
 def read_certificate(path: Path) -> dict:
@@ -40,34 +46,38 @@ def only_release_apk(root: Path) -> Path:
     return apk
 
 
-# AOSP ApkSignerTool prints SDK-qualified labels for V3.1/V3 groups (649-677),
-# or one legacy numbered label. Repeated certificates do not authorize key rotation.
+# These human-friendly labels are diagnostic-only, never signing authority.
 SIGNER_LABEL = r'(?:Signer #([1-9][0-9]*)|Signer \(minSdkVersion=([0-9]{1,10})(?: \(dev release=true\))?, maxSdkVersion=([0-9]{1,10})\))'
 CERTIFICATE_LINE = re.compile(SIGNER_LABEL + r' certificate SHA-256 digest: ([a-fA-F0-9]{64})')
 
 
-def verify_signature(output: str, expected: str) -> str:
-    lines = [line for line in output.splitlines() if line.startswith('Signer') and 'certificate SHA-256 digest:' in line]
-    certificates = []
-    for line in lines:
-        match = CERTIFICATE_LINE.fullmatch(line)
-        if match is None:
-            raise ValueError('APK signing certificate does not match the pinned release identity')
-        certificates.append(match)
-    if not certificates:
-        raise ValueError('APK signing certificate does not match the pinned release identity')
-    if any(match[4].lower() != expected for match in certificates):
-        raise ValueError('APK signing certificate does not match the pinned release identity')
-    numbered = [match for match in certificates if match[1] is not None]
-    if numbered and (len(certificates) != 1 or numbered[0][1] != '1'):
+def verify_signature(output: str, expected: str, binary: dict) -> str:
+    # The native subprocess must also exit zero (enforced by verify_release).
+    # Parse proof/count lines strictly, not localized certificate display labels.
+    counts = [line for line in output.splitlines() if line.startswith('Number of signers')]
+    if counts != ['Number of signers: 1']:
         raise ValueError('APK must have exactly one release signer')
-    if any(match[2] is not None and not 1 <= int(match[2]) <= int(match[3]) <= 2147483647
-           for match in certificates):
-        raise ValueError('Invalid APK signer SDK range')
-    if re.findall(r'^Number of signers: ([0-9]+)\s*$', output, re.MULTILINE) != ['1']:
-        raise ValueError('APK must have exactly one release signer')
-    if not re.search(r'^Verified using v[23](?:\.1)? scheme [^\n]*: true\s*$', output, re.MULTILINE):
+    schemes = {}
+    for line in output.splitlines():
+        if not line.startswith('Verified using'):
+            continue
+        match = re.fullmatch(r'Verified using (v1|v2|v3|v3\.1|v4) scheme \(([^\r\n]{1,64})\): (true|false)', line)
+        if match is None or match[1] in schemes:
+            raise ValueError('Unrecognized or duplicate APK signature proof')
+        label = 'JAR signing' if match[1] == 'v1' else 'APK Signature Scheme ' + match[1]
+        if match[2] != label:
+            raise ValueError('Unrecognized APK signature scheme')
+        schemes[match[1]] = match[3] == 'true'
+    modern = {scheme for scheme, verified in schemes.items() if verified and scheme in ('v2', 'v3', 'v3.1')}
+    if not modern:
         raise ValueError('APK requires a verified v2 or v3 signature')
+    leaves = binary.get('certificates', [])
+    if binary.get('complete') is not True or binary.get('source') != certificates.SOURCE or not 1 <= len(leaves) <= certificates.MAX_SIGNERS:
+        raise ValueError('Incomplete binary APK certificate evidence')
+    if any(leaf['certificate_sha256'] != expected for leaf in leaves):
+        raise ValueError('APK signing certificate does not match the pinned release identity')
+    if modern != {leaf['scheme'] for leaf in leaves}:
+        raise ValueError('Native verified schemes do not match binary APK signing schemes')
     return expected
 
 
@@ -108,7 +118,8 @@ def inspect_with_sdk(command: list[str]) -> tuple[str, int | None, Exception | N
 
 
 def public_diagnostics(signature: str, manifest: str, signature_code: int | None,
-                       manifest_code: int | None, expected: str, commit: str, digest: str) -> dict:
+                       manifest_code: int | None, expected: str, commit: str, digest: str,
+                       binary: dict) -> dict:
     # Strictly allowlist public fields. Never retain raw stdout/stderr, DNs, paths,
     # warnings, environment or signing inputs. Lists are capped even for bad SDK output.
     hashes = []
@@ -131,6 +142,7 @@ def public_diagnostics(signature: str, manifest: str, signature_code: int | None
     return {
         'classification': 'PUBLIC-DIAGNOSTIC-NOT-RELEASE-APPROVAL',
         'source_commit': commit, 'apk_sha256': digest, 'expected_certificate_sha256': expected,
+        'binary_certificates': binary,
         'apksigner': {
             'returncode': signature_code, 'certificate_sha256': hashes, 'signer_labels': labels,
             'unrecognized_certificate_labels': unknown,
@@ -155,33 +167,74 @@ def verify_release(apks: Path, certificate: Path, build_tools: Path, output: Pat
         raise ValueError('Expected exact source commit SHA')
     pin = read_certificate(certificate)
     apk = only_release_apk(apks)
-    native = inspect_apk(apk)
+    with apk.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    native_error = None
+    try:
+        native = inspect_apk(apk)
+        if native['sha256'] != digest:
+            raise ValueError('APK bytes changed during native packaging inspection')
+    except (ValueError, OSError, zipfile.BadZipFile) as error:
+        native_error = error
     signature, signature_code, signature_error = inspect_with_sdk(
         [str(build_tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)])
     # Gather manifest evidence before enforcing the signature gate, without approving
     # or copying the APK. A pin mismatch must not hide the effective manifest.
     manifest, manifest_code, manifest_error = inspect_with_sdk(
         [str(build_tools / 'aapt'), 'dump', 'badging', str(apk)])
+    binary_error = None
+    try:
+        binary = certificates.extract_certificates(apk)
+    except certificates.CertificateParseError as error:
+        binary, binary_error = error.evidence, error
+    except OSError as error:
+        binary = {'source': certificates.SOURCE, 'complete': False,
+                  'certificates': [], 'error': 'apk-read-failed', 'apk_sha256': None,
+                  'classification': 'EXTRACT-ONLY-NOT-SIGNATURE-VERIFICATION'}
+        binary_error = error
     if diagnostics is not None:
         report = public_diagnostics(signature, manifest, signature_code, manifest_code,
-                                    pin['certificate_sha256'], commit, native['sha256'])
+                                    pin['certificate_sha256'], commit, digest, binary)
+        report['native_packaging_passed'] = native_error is None
+        report['same_apk_bytes'] = binary['apk_sha256'] == digest
         diagnostics.parent.mkdir(parents=True, exist_ok=True)
         diagnostics.write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
     if signature_error is not None:
         raise signature_error
-    verify_signature(signature, pin['certificate_sha256'])
+    if signature_code != 0:
+        raise ValueError('Native apksigner did not exit successfully')
+    if binary_error is not None:
+        raise binary_error
+    if binary['apk_sha256'] != digest:
+        raise ValueError('APK bytes changed after native signature verification')
+    if native_error is not None:
+        raise native_error
+    verify_signature(signature, pin['certificate_sha256'], binary)
     if manifest_error is not None:
         raise manifest_error
+    if manifest_code != 0:
+        raise ValueError('Native aapt did not exit successfully')
     identity = verify_manifest(manifest, package_id, version, code)
     evidence = dict(pin, **identity, source_commit=commit, variant='release', abi='arm64-v8a',
-                    signature_verified=True, sha256=native['sha256'])
+                    signature_verified=True, sha256=digest, certificate_source=certificates.SOURCE,
+                    signing_certificates=binary['certificates'])
+    with apk.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+            raise ValueError('APK bytes changed before staging')
     output.mkdir(parents=True, exist_ok=False)
     target = output / APK_NAME
-    shutil.copyfile(apk, target)
-    with target.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != evidence['sha256']:
-            raise ValueError('APK bytes changed after verification')
-    (output / RECEIPT_NAME).write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf8')
+    try:
+        shutil.copyfile(apk, target)
+        for path in (apk, target):
+            with path.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != evidence['sha256']:
+                    raise ValueError('APK bytes changed after verification or during copy')
+        (output / RECEIPT_NAME).write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf8')
+    except (OSError, ValueError):
+        # mkdir above established exclusive ownership; never remove a pre-existing
+        # directory, and never leave a partial APK where an uploader might find it.
+        shutil.rmtree(output)
+        raise
     return evidence
 
 

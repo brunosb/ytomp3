@@ -4,7 +4,7 @@ import { test } from 'node:test'
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 
-test('release waits for one shared native pipeline and publishes both targets at the tested SHA', () => {
+test('release waits for one shared native pipeline and publishes selected targets at the tested SHA', () => {
   const workflow = read('../.github/workflows/build.yml')
   assert.match(workflow, /uses: \.\/\.github\/workflows\/android\.yml/)
   assert.match(workflow, /needs: native/)
@@ -16,6 +16,68 @@ test('release waits for one shared native pipeline and publishes both targets at
   assert.match(workflow, /fail_on_unmatched_files: true/)
   assert.match(workflow, /draft: false/)
   assert.match(workflow, /prerelease: false/)
+})
+
+test('APK-first is an explicit typed manual choice and only manual Android skips Windows', () => {
+  const caller = read('../.github/workflows/build.yml')
+  const native = read('../.github/workflows/android.yml')
+  for (const workflow of [caller, native]) {
+    assert.match(workflow, /targets:\n\s+description:[^\n]+\n\s+type: choice\n\s+default: both\n\s+options: \[both, android\]/)
+  }
+  assert.match(native, /workflow_call:\n\s+inputs:\n\s+targets:\n\s+type: string\n\s+default: both/)
+  assert.match(caller, /with:\n\s+targets: \$\{\{ github.event_name == 'workflow_dispatch' && inputs.targets \|\| 'both' \}\}/)
+  const windows = native.split(/^  windows-regression:\n/m)[1]
+  assert.match(windows, /if: github.event_name != 'workflow_dispatch' \|\| inputs.targets != 'android'/)
+  assert.match(windows, /needs: verify/)
+  assert.doesNotMatch(windows, /continue-on-error: true/)
+  const gate = windows.match(/^    if: (.+)$/m)[1]
+  const runWindows = new Function('github', 'inputs', `return (${gate})`)
+  // Exercise the actual workflow gate, including an automatic run with android input.
+  for (const [event, targets, shouldRun] of [
+    ['push', 'both', true], ['push', 'android', true], ['pull_request', 'android', true],
+    ['workflow_dispatch', undefined, true], ['workflow_dispatch', 'both', true],
+    ['workflow_dispatch', 'android', false], ['workflow_dispatch', 'invalid', true],
+  ]) {
+    assert.equal(runWindows({ event_name: event }, { targets }), shouldRun)
+  }
+})
+
+test('selected-target publication still waits for native success and conditionally downloads Windows', () => {
+  const workflow = read('../.github/workflows/build.yml')
+  const publish = workflow.split(/^  publish:\n/m)[1]
+  assert.match(publish, /needs: native/)
+  assert.match(publish, /needs.native.result == 'success' &&/)
+  assert.match(publish, /RELEASE_TARGETS: \$\{\{ github.event_name == 'workflow_dispatch' && inputs.targets \|\| 'both' \}\}/)
+  const steps = publish.split(/^      - /m).slice(1)
+  const windows = steps.find(step => step.includes('name: YToMP3-Windows-regression'))
+  assert.match(windows, /if: env.RELEASE_TARGETS == 'both'/)
+  const android = steps.find(step => step.includes('name: YToMP3-Android-ARM64-release'))
+  assert.doesNotMatch(android, /if:/)
+  assert.match(publish, /--targets "\$RELEASE_TARGETS"/)
+  assert.match(publish, /if \[\[ "\$RELEASE_TARGETS" == both \]\]; then/)
+  assert.match(publish, /windows_args=\(--windows incoming\/windows\)/)
+  assert.match(publish, /Windows adiado[^\n]*v0\.1\.2[^\n]*não foi validado/)
+  assert.doesNotMatch(publish, /always\(\)|continue-on-error: true|releases\/download\/.*exe/)
+  const gate = publish.match(/^    if: >-\n([\s\S]*?)^    runs-on:/m)[1].trim()
+  const canPublish = new Function('needs', 'github', 'inputs', `return (${gate})`)
+  for (const targets of ['android', 'both']) {
+    for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
+      const needs = { native: { result } }
+      const manual = { event_name: 'workflow_dispatch', ref: 'refs/heads/feature' }
+      assert.equal(canPublish(needs, manual, { targets, publish: true }), result === 'success')
+      assert.equal(canPublish(needs, manual, { targets, publish: false }), false)
+      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/main' }, { targets }), result === 'success')
+      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/feature' }, { targets }), false)
+    }
+  }
+  const native = read('../.github/workflows/android.yml')
+  const androidJob = native.split(/^  android:\n/m)[1].split(/^  windows-regression:\n/m)[0]
+  assert.match(androidJob, /needs: verify/)
+  assert.doesNotMatch(androidJob, /inputs.targets|continue-on-error: true/)
+  const verifyJob = native.split(/^  verify:\n/m)[1].split(/^  android:\n/m)[0]
+  assert.match(verifyJob, /npm test/)
+  assert.match(verifyJob, /python3 -m unittest discover -s tests/)
+  assert.match(verifyJob, /npm run build:ui/)
 })
 
 test('publication serializes across refs without serializing native builds across refs', () => {
@@ -41,6 +103,14 @@ test('tag verification is immediately before the publisher inside the serialized
   const publisher = steps.findIndex(step => step.includes('uses: softprops/action-gh-release@v2'))
   assert.notEqual(verification, -1, 'tag verification must run inside the publication job')
   assert.equal(publisher, verification + 1, 'no step may separate tag verification from publication')
+  const guard = steps[verification]
+  assert.match(guard, /GITHUB_TOKEN: \$\{\{ github.token \}\}/,
+    'only the read-only release verification step receives the API token explicitly')
+  assert.match(guard, /--assets release-assets/,
+    'the existing tag guard must compare release assets against the exact staged names')
+  for (const step of steps.filter((_, index) => index !== verification)) {
+    assert.doesNotMatch(step, /GITHUB_TOKEN:|github\.token/)
+  }
 })
 
 test('feature validation never publishes automatically; publication is explicit or on main', () => {

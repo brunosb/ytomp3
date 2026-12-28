@@ -6,7 +6,17 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      targets:
+        description: Platforms to build and validate (Android-only delivery must be explicitly selected)
+        type: choice
+        default: both
+        options: [both, android]
   workflow_call:
+    inputs:
+      targets:
+        type: string
+        default: both
     secrets:
       ANDROID_KEYSTORE_BASE64:
         required: true
@@ -127,6 +137,8 @@ jobs:
           retention-days: 7
 
   windows-regression:
+    # Automatic/default runs retain Windows gates; only explicit manual APK-first skips them.
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'android'
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 35

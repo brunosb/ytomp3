@@ -14,7 +14,19 @@ O escopo é o mesmo do desktop: um link de vídeo por operação, extração do 
 
 ## APK release assinado
 
-O workflow **Android APK and desktop regression** gera um APK **release ARM64**, não depurável e assinado com identidade permanente PKCS12, para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-release`, com retenção de sete dias. O workflow reutilizável também é chamado por **Build installer and Android release**, que aguarda os testes e as duas compilações e publica o APK junto do instalador Windows na mesma Release/tag. A publicação acontece na `main` ou mediante execução manual com `publish=true`; uma validação comum de feature branch não publica. Nenhum desses fluxos publica na Play Store.
+O workflow **Android APK and desktop regression** gera um APK **release ARM64**, não depurável e assinado com identidade permanente PKCS12, para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-release`, com retenção de sete dias. O workflow reutilizável também é chamado por **Build installer and Android release**. Por padrão (`targets=both`), aguarda os testes e as duas compilações e publica o APK junto do instalador Windows na mesma Release/tag, da mesma revisão. A publicação acontece na `main` ou mediante execução manual com `publish=true` (padrão `false`); uma validação comum de feature branch não publica. Nenhum desses fluxos publica na Play Store.
+
+### Entrega APK-first autorizada
+
+Somente uma execução **manual** com `targets=android` pula o job `windows-regression`. O input é uma escolha explícita (`both`/`android`, padrão `both`), repassado como string ao workflow reutilizável. Pushes e PRs conservam os gates Windows; pushes para `main` sempre usam `both`. O modo Android mantém todos os testes compartilhados, os testes Kotlin, o build release assinado e a verificação de assinatura/identidade/ABI/bibliotecas nativas; não é um build debug nem um bypass de validação Android.
+
+Após revisão independente, no workflow **build.yml** e na branch `fix/engine-updates-and-releases`:
+
+- Validação remota sem publicação: `targets=android`, `publish=false`.
+- Entrega APK-only autorizada: `targets=android`, `publish=true`.
+- Fluxo padrão futuro: `targets=both`, com `publish=true` somente quando a publicação for desejada; falha de qualquer plataforma bloqueia a Release.
+
+A entrega v0.1.3 APK-only terá exatamente `YToMP3-Android-arm64.apk`, `build-info.json` e `SHA256SUMS.txt` como assets. Manifesto e notas identificam o escopo Android e o Windows adiado/não testado nessa revisão. O EXE anterior permanece na [Release v0.1.2](https://github.com/brunosb/ytomp3/releases/tag/v0.1.2), sem alteração, cópia ou mudança de versão. Selecionar Android em **android.yml** diretamente apenas valida/gera artefatos; a publicação pertence a **build.yml**.
 
 No celular, use o [download direto do APK da última Release](https://github.com/brunosb/ytomp3/releases/latest/download/YToMP3-Android-arm64.apk): não é ZIP nem exige navegar nos artefatos do Actions. Os artefatos temporários continuam disponíveis como alternativa de validação.
 
@@ -72,7 +84,7 @@ Para release local, forneça essas quatro variáveis Gradle com `ANDROID_KEYSTOR
 
 Antes do upload, `scripts/verify-android-release.py` exige um único APK release, executa `apksigner verify --verbose --print-certs`, compara o certificado ao fingerprint público e verifica via `aapt dump badging` que o aplicativo não é depurável/test-only, tem identidade/versão esperadas, API mínima 26 e ABI ARM64. Também executa a inspeção nativa de `verify-apk.py`. Só então copia os bytes para `verified-android/YToMP3-Android-arm64.apk` e grava `android-verification.json` com SHA-256, identidade, variante e revisão fonte.
 
-O empacotador da Release exige esse comprovante, o mesmo SHA de origem, fingerprint e hash dos bytes recebidos; não renomeia um APK debug para fingir release. `build-info.json` registra a variante release, a assinatura verificada e os hashes dos dois instaladores; `SHA256SUMS.txt` confere os downloads. Os gates das duas plataformas, a verificação da tag e o mutex global de publicação continuam obrigatórios. O APK direto da Release não é ZIP e não expira com os artefatos temporários do Actions.
+O empacotador da Release exige esse comprovante, o mesmo SHA de origem, fingerprint e hash dos bytes recebidos nos dois modos; não renomeia um APK debug para fingir release. `build-info.json` registra plataformas, variante release, assinatura verificada e hashes dos arquivos selecionados; `SHA256SUMS.txt` confere os downloads. Em `both`, exige também o EXE da versão corrente, gerando quatro assets. Em `android`, não aceita diretório Windows, não inclui nem afirma ter testado EXE e gera três assets. A publicação aguarda o sucesso do workflow nativo para os alvos selecionados. A verificação da tag e o mutex global de publicação continuam obrigatórios em ambos os modos. O APK direto da Release não é ZIP e não expira com os artefatos temporários do Actions.
 
 ## Validação e limites
 
@@ -86,7 +98,7 @@ Antes de considerar a versão pronta para distribuição, validar em aparelho re
 
 A verificação do APK exige alinhamento de 16 KB nos executáveis ARM64 principais, incluindo a biblioteca Rust. Entretanto, a inspeção dos arquivos internos do FFmpeg 0.18.1 encontrou cinco bibliotecas WebP ainda alinhadas a 4 KB (`libsharpyuv`, `libwebpdecoder`, `libwebp`, `libwebpdemux`, `libwebpmux`). A compatibilidade completa com aparelhos de 16 KB permanece pendente e não é garantida por este APK release. Corrigir essas bibliotecas de terceiros e validar no aparelho é uma etapa adicional; o alinhamento da biblioteca Rust, sozinho, não resolve essa dependência.
 
-O pipeline de Release agora reutiliza a verificação e as compilações Android/Windows, evitando builds independentes que publiquem arquivos de revisões diferentes. A `main` só muda mediante integração explícita; uma Release manual pode apontar para a revisão testada de uma feature branch sem fazer merge na `main`.
+O pipeline de Release reutiliza a verificação e as compilações selecionadas (Android/Windows por padrão), evitando builds independentes que publiquem arquivos de revisões diferentes. A `main` só muda mediante integração explícita; uma Release manual pode apontar para a revisão testada de uma feature branch sem fazer merge na `main`. APK-first não declara Windows validado e não retoma a correção do build Windows adiado.
 
 ## Atualização do motor
 
