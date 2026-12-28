@@ -1,7 +1,8 @@
-"""Release-gate tests with explicit SDK-output fixtures, not signed deliverables."""
+"""SDK API boundary mocks and binary fixtures, NOT native signature proof/deliverables."""
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +19,12 @@ Verified using v2 scheme (APK Signature Scheme v2): true
 Number of signers: 1
 Signer #1 certificate SHA-256 digest: {FINGERPRINT}
 '''
+
+def sdk_proof(**changes):
+    return {**dict(verified=True, signer_count=1, certificate_sha256=[FINGERPRINT],
+                   schemes={'v2': True, 'v3': False, 'v3.1': False}), **changes}
+
+
 BADGING = """package: name='com.bruno.ytomp3' versionCode='1003' versionName='0.1.3' platformBuildVersionName='16'
 sdkVersion:'26'
 application: label='YToMP3' icon='res/icon.png'
@@ -42,37 +49,51 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
         self.pin.write_text(json.dumps({'certificate_sha256': FINGERPRINT, 'alias': 'ytomp3', 'store_type': 'PKCS12'}))
         self.output = self.root / 'verified'
         self.commit = 'a' * 40
+        # Explicit SDK API boundary mock: no local Java or native signature claim.
+        self.api_patch = patch.object(self.module, 'inspect_signature_api',
+                                      return_value=(sdk_proof(), 0, 0, None))
+        self.api = self.api_patch.start()
+        self.addCleanup(self.api_patch.stop)
 
     def binary(self):
         return self.module.certificates.extract_certificates(self.apk)
 
-    def test_requires_binary_pin_and_recognized_modern_native_signature_proof(self):
+    def test_requires_structured_verified_single_pinned_modern_sdk_proof(self):
         binary = self.binary()
-        self.assertEqual(self.module.verify_signature(SIGNATURE, FINGERPRINT, binary), FINGERPRINT)
-        # Human fingerprint output is deliberately non-authoritative, including absent,
-        # translated/future labels and contradictory displayed fingerprints.
-        no_labels = '\n'.join(line for line in SIGNATURE.splitlines() if not line.startswith('Signer')) + '\n'
-        for output in [no_labels, SIGNATURE.replace(FINGERPRINT, 'cd' * 32),
-                       SIGNATURE.replace('Signer #1', 'Future localized certificate label')]:
-            self.assertEqual(self.module.verify_signature(output, FINGERPRINT, binary), FINGERPRINT)
-        for bad in [SIGNATURE.replace('true', 'false'), '',
-                    SIGNATURE.replace('Number of signers: 1', 'Number of signers: 2'),
-                    SIGNATURE + 'Number of signers: 1\n',
-                    SIGNATURE.replace('v2 scheme', 'v3.2 scheme'),
-                    SIGNATURE.replace('(APK Signature Scheme v2)', '(unrecognized scheme)'),
-                    SIGNATURE + 'Verified using v2 scheme (APK Signature Scheme v2): false\n',
-                    SIGNATURE.replace('v2 scheme (APK Signature Scheme v2)', 'v3 scheme (APK Signature Scheme v3)')]:
-            with self.subTest(output=bad), self.assertRaises(ValueError):
-                self.module.verify_signature(bad, FINGERPRINT, binary)
+        self.assertEqual(self.module.verify_signature(sdk_proof(), FINGERPRINT, binary), FINGERPRINT)
+        bad_proofs = [None, {}, SIGNATURE, sdk_proof(verified=False), sdk_proof(verified=1),
+                      sdk_proof(signer_count=0, certificate_sha256=[]),
+                      sdk_proof(signer_count=2, certificate_sha256=[FINGERPRINT] * 2),
+                      sdk_proof(signer_count=True), sdk_proof(certificate_sha256=['cd' * 32]),
+                      sdk_proof(certificate_sha256=[FINGERPRINT, 'cd' * 32]),
+                      sdk_proof(schemes={'v2': False, 'v3': False, 'v3.1': False}),
+                      sdk_proof(schemes={'v2': False, 'v3': True, 'v3.1': False}),
+                      sdk_proof(schemes={'v2': True, 'v3': False, 'v3.1': False, 'v3.2': True}),
+                      sdk_proof(schemes={'v2': 1, 'v3': False, 'v3.1': False}),
+                      sdk_proof(extra=True)]
+        for proof in bad_proofs:
+            with self.subTest(proof=proof), self.assertRaises(ValueError):
+                self.module.verify_signature(proof, FINGERPRINT, binary)
         with self.assertRaises(ValueError):
-            self.module.verify_signature(SIGNATURE, 'cd' * 32, binary)
+            self.module.verify_signature(sdk_proof(), 'cd' * 32, binary)
+
+    def test_extra_unknown_human_proof_does_not_veto_valid_sdk_api_and_binary(self):
+        digest = hashlib.sha256(self.apk.read_bytes()).hexdigest()
+        display = SIGNATURE + 'Verified using future extra scheme (unknown display): true\n'
+        with patch.object(self.module, 'inspect_apk', return_value={'sha256': digest}), \
+             patch.object(self.module.subprocess, 'run', side_effect=[
+                 subprocess.CompletedProcess([], 0, display, ''),
+                 subprocess.CompletedProcess([], 0, BADGING, '')]):
+            self.module.verify_release(self.apks, self.pin, self.root, self.output, self.commit,
+                                       'com.bruno.ytomp3', '0.1.3', 1003)
+        self.api.assert_called_once_with(self.apk, self.root)
+        self.assertTrue(self.output.exists())
 
     def test_all_v2_v3_v31_sdk_groups_must_have_same_pinned_leaf(self):
         pairs = [(V2, scheme_value()), (V3, scheme_value(V3, [signer(V3, sdk=(28, 32))])),
                  (V31, scheme_value(V31, [signer(V31, sdk=(33, 2147483647))]))]
         self.apk.write_bytes(apk_bytes(pairs))
-        output = SIGNATURE + ''.join(f'Verified using {scheme} scheme (APK Signature Scheme {scheme}): true\n'
-                                     for scheme in ['v3', 'v3.1'])
+        output = sdk_proof(schemes={'v2': True, 'v3': True, 'v3.1': True})
         self.assertEqual(self.module.verify_signature(output, FINGERPRINT, self.binary()), FINGERPRINT)
         self.apk.write_bytes(apk_bytes(pairs[:2] + [(V31, scheme_value(V31, [signer(V31, OTHER_CERT, (33, 2147483647))]))]))
         with self.assertRaisesRegex(ValueError, 'pinned release identity'):
@@ -81,6 +102,94 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
         incomplete['complete'] = False
         with self.assertRaises(ValueError):
             self.module.verify_signature(output, FINGERPRINT, incomplete)
+
+    def test_java_helper_contract_uses_official_sdk_and_public_fields_only(self):
+        source = (ROOT / 'scripts/AndroidReleaseVerifier.java').read_text()
+        for required in ['import com.android.apksig.ApkVerifier;',
+                         'new ApkVerifier.Builder(new File(args[0])).build().verify()',
+                         '.isVerified()', '.getSignerCertificates()', '.getEncoded()',
+                         '.isVerifiedUsingV2Scheme()', '.isVerifiedUsingV3Scheme()',
+                         '.isVerifiedUsingV31Scheme()', 'MessageDigest.getInstance("SHA-256")']:
+            self.assertIn(required, source)
+        for forbidden in ['printStackTrace', 'getSubject', 'getenv', 'Runtime.getRuntime',
+                          'ProcessBuilder', 'System.err', 'URLClassLoader']:
+            self.assertNotIn(forbidden, source)
+        self.assertLessEqual(len(source.splitlines()), 65)
+
+    def test_sdk_api_json_rejects_malformed_duplicate_unbounded_or_unknown_fields(self):
+        valid = json.dumps(sdk_proof())
+        self.assertEqual(self.module.parse_signature_api(valid), sdk_proof())
+        for text in ['', 'null', '[]', valid + ' trailing',
+                     valid.replace('"verified": true', '"verified": true, "verified": true'),
+                     json.dumps(sdk_proof(extra=True)), ' ' * 8193 + valid,
+                     json.dumps(sdk_proof(schemes={'v3.2': True})), '[' * 2000 + ']' * 2000]:
+            with self.subTest(text=text[:100]), self.assertRaises(ValueError):
+                self.module.parse_signature_api(text)
+
+    def test_sdk_api_subprocess_boundary_mock_is_isolated_and_fail_closed(self):
+        self.api_patch.stop()
+        jar = self.root / 'tools/lib/apksigner.jar'
+        jar.parent.mkdir(parents=True)
+        jar.touch()
+        java_home = self.root / 'jdk'
+        observed = []
+        def process(command, **kwargs):
+            observed.append(command)
+            directory = Path(command[command.index('-d') + 1]) if '-d' in command else Path(command[2].split(os.pathsep)[0])
+            self.assertEqual(directory.parent, self.root)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            return subprocess.CompletedProcess(command, 0, '' if '-d' in command else json.dumps(sdk_proof()), '')
+        with patch.dict(os.environ, {'JAVA_HOME': str(java_home), 'RUNNER_TEMP': str(self.root)}), \
+             patch.object(self.module.subprocess, 'run', side_effect=process):
+            proof, compile_code, code, error = self.module.inspect_signature_api(self.apk, self.root / 'tools')
+        self.assertIsNone(error)
+        self.assertEqual((compile_code, code, proof), (0, 0, sdk_proof()))
+        self.assertEqual(observed[0][0], str(java_home / 'bin/javac'))
+        self.assertEqual(observed[1][0], str(java_home / 'bin/java'))
+        self.assertIn('-proc:none', observed[0])
+        self.assertEqual(observed[0][observed[0].index('-cp') + 1], str(jar))
+        classpath = observed[1][2].split(os.pathsep)
+        self.assertEqual(classpath[1:], [str(jar)])
+        self.assertEqual(observed[1][3:], ['AndroidReleaseVerifier', str(self.apk)])
+        self.assertFalse(Path(classpath[0]).exists())
+        for outputs in [
+                [subprocess.CalledProcessError(1, ['javac'], output='SECRET')],
+                [subprocess.CompletedProcess([], 0, '', ''), subprocess.CalledProcessError(1, ['java'], output=json.dumps(sdk_proof(verified=False)))],
+                [subprocess.CompletedProcess([], 0, '', ''), subprocess.CompletedProcess([], 0, 'bad JSON SECRET', '')],
+                [subprocess.CompletedProcess([], 0, '', ''), subprocess.TimeoutExpired(['java'], 60)],
+                [FileNotFoundError('SECRET')]]:
+            with self.subTest(outputs=outputs), \
+                 patch.dict(os.environ, {'JAVA_HOME': str(java_home), 'RUNNER_TEMP': str(self.root)}), \
+                 patch.object(self.module.subprocess, 'run', side_effect=outputs):
+                proof, _, _, error = self.module.inspect_signature_api(self.apk, self.root / 'tools')
+                self.assertIsInstance(error, ValueError)
+                self.assertNotIn('SECRET', str(error))
+                if len(outputs) == 2 and isinstance(outputs[1], subprocess.CalledProcessError):
+                    self.assertFalse(proof['verified'])
+
+    def test_api_failure_or_unverified_json_never_falls_back_to_cli_proof(self):
+        digest = hashlib.sha256(self.apk.read_bytes()).hexdigest()
+        diagnostics = self.root / 'diagnostics.json'
+        for api_result in [(None, 1, None, ValueError('compile failed')),
+                           (None, 0, 0, ValueError('bad JSON')),
+                           (sdk_proof(verified=False), 0, 1, ValueError('verification failed')),
+                           (sdk_proof(), 0, 1, None),
+                           (sdk_proof(signer_count=0, certificate_sha256=[]), 0, 0, None),
+                           (sdk_proof(signer_count=2, certificate_sha256=[FINGERPRINT, 'cd' * 32]), 0, 0, None),
+                           (sdk_proof(schemes={'v2': False, 'v3': True, 'v3.1': False}), 0, 0, None)]:
+            self.api.return_value = api_result
+            with self.subTest(api_result=api_result), \
+                 patch.object(self.module, 'inspect_apk', return_value={'sha256': digest}), \
+                 patch.object(self.module.subprocess, 'run', side_effect=[
+                     subprocess.CompletedProcess([], 0, SIGNATURE, ''),
+                     subprocess.CompletedProcess([], 0, BADGING, '')]):
+                with self.assertRaises(ValueError):
+                    self.module.verify_release(self.apks, self.pin, self.root, self.output, self.commit,
+                                               'com.bruno.ytomp3', '0.1.3', 1003, diagnostics=diagnostics)
+                report = json.loads(diagnostics.read_text())
+                self.assertEqual(report['sdk_api']['result'], api_result[0])
+                self.assertTrue(report['binary_certificates']['complete'])
+                self.assertFalse(self.output.exists())
 
     def test_manifest_requires_release_identity_version_and_non_debuggable_application(self):
         result = self.module.verify_manifest(BADGING, 'com.bruno.ytomp3', '0.1.3', 1003)
@@ -141,10 +250,11 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
 
     def test_failed_certificate_or_manifest_gate_never_creates_upload_output(self):
         digest = hashlib.sha256(self.apk.read_bytes()).hexdigest()
-        cases = [(SIGNATURE.replace('true', 'false'), BADGING),
-                 (SIGNATURE, BADGING + 'application-debuggable\n'),
-                 (SIGNATURE, BADGING.replace("versionCode='1003'", "versionCode='1002'"))]
-        for signature, badging in cases:
+        cases = [(SIGNATURE, BADGING, sdk_proof(verified=False)),
+                 (SIGNATURE, BADGING + 'application-debuggable\n', sdk_proof()),
+                 (SIGNATURE, BADGING.replace("versionCode='1003'", "versionCode='1002'"), sdk_proof())]
+        for signature, badging, proof in cases:
+            self.api.return_value = (proof, 0, 0, None)
             with self.subTest(signature=signature, badging=badging):
                 with patch.object(self.module, 'inspect_apk', return_value={'sha256': digest}), \
                      patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, signature, ''),
@@ -177,6 +287,9 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
         self.assertIn('Signer #1', report['apksigner']['signer_labels'])
         self.assertEqual(report['apksigner']['unrecognized_certificate_labels'], 101)
         self.assertEqual(report['apksigner']['returncode'], 0)
+        self.assertEqual(report['sdk_api']['result'], sdk_proof())
+        self.assertEqual(report['sdk_api']['compile_returncode'], 0)
+        self.assertEqual(report['sdk_api']['returncode'], 0)
         self.assertEqual(report['binary_certificates']['source'], 'APK-Signing-Block/leaf-DER/SHA-256')
         self.assertTrue(report['binary_certificates']['complete'])
         self.assertEqual(report['binary_certificates']['certificates'][0]['certificate_sha256'], hashlib.sha256(OTHER_CERT).hexdigest())
@@ -265,6 +378,8 @@ class AndroidReleaseVerificationTests(unittest.TestCase):
             directory = tools / version
             directory.mkdir()
             (directory / 'apksigner').touch()
+            (directory / 'lib').mkdir()
+            (directory / 'lib/apksigner.jar').touch()
             if version != '38.0.0':
                 (directory / 'aapt').touch()
         self.assertEqual(self.module.latest_build_tools(sdk), tools / '37.0.0')

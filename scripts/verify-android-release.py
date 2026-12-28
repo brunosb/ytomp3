@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,24 +52,73 @@ SIGNER_LABEL = r'(?:Signer #([1-9][0-9]*)|Signer \(minSdkVersion=([0-9]{1,10})(?
 CERTIFICATE_LINE = re.compile(SIGNER_LABEL + r' certificate SHA-256 digest: ([a-fA-F0-9]{64})')
 
 
-def verify_signature(output: str, expected: str, binary: dict) -> str:
-    # The native subprocess must also exit zero (enforced by verify_release).
-    # Parse proof/count lines strictly, not localized certificate display labels.
-    counts = [line for line in output.splitlines() if line.startswith('Number of signers')]
-    if counts != ['Number of signers: 1']:
+def parse_signature_api(output: str) -> dict:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('Duplicate SDK API JSON field')
+            result[key] = value
+        return result
+
+    if not isinstance(output, str) or len(output) > 8192:
+        raise ValueError('Invalid bounded SDK API JSON')
+    proof = json.loads(output, object_pairs_hook=unique_object)
+    if not isinstance(proof, dict) or set(proof) != {'verified', 'signer_count', 'certificate_sha256', 'schemes'}:
+        raise ValueError('Invalid SDK API proof fields')
+    hashes, schemes = proof['certificate_sha256'], proof['schemes']
+    if (type(proof['verified']) is not bool or type(proof['signer_count']) is not int
+            or not 0 <= proof['signer_count'] <= 32 or not isinstance(hashes, list)
+            or len(hashes) != proof['signer_count']
+            or any(not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value) for value in hashes)
+            or not isinstance(schemes, dict) or set(schemes) != {'v2', 'v3', 'v3.1'}
+            or any(type(value) is not bool for value in schemes.values())):
+        raise ValueError('Invalid SDK API proof types or schemes')
+    return proof
+
+
+def inspect_signature_api(apk: Path, build_tools: Path) -> tuple[dict | None, int | None, int | None, Exception | None]:
+    compile_code = api_code = None
+    proof = None
+    try:
+        jar = (build_tools / 'lib/apksigner.jar').resolve(strict=True)
+        home = os.environ.get('JAVA_HOME')
+        compiler = str(Path(home) / 'bin/javac') if home else shutil.which('javac', path=os.defpath)
+        if not compiler:
+            raise ValueError('JDK compiler required')
+        java = Path(compiler).resolve().parent / 'java'
+        temporary = os.environ.get('RUNNER_TEMP') or os.environ.get('TMPDIR')
+        if not temporary:
+            raise ValueError('Runner temporary directory required')
+        with tempfile.TemporaryDirectory(prefix='android-release-verifier-', dir=temporary) as directory:
+            os.chmod(directory, 0o700)
+            _, compile_code, error = inspect_with_sdk([
+                compiler, '-proc:none', '-implicit:none', '-sourcepath', directory,
+                '-cp', str(jar), '-d', directory, str(ROOT / 'scripts/AndroidReleaseVerifier.java')])
+            if error is not None or compile_code != 0:
+                raise ValueError('SDK API helper compilation failed')
+            output, api_code, error = inspect_with_sdk([
+                str(java), '-cp', os.pathsep.join((directory, str(jar))),
+                'AndroidReleaseVerifier', str(apk)])
+            # Even a nonzero SDK result may contain bounded public evidence.
+            proof = parse_signature_api(output)
+            if error is not None or api_code != 0:
+                raise ValueError('SDK API verification process failed')
+        return proof, compile_code, api_code, None
+    except (ValueError, OSError) as error:
+        return proof, compile_code, api_code, ValueError('Native SDK API proof unavailable')
+
+
+def verify_signature(proof: dict, expected: str, binary: dict) -> str:
+    # Revalidate even at the Python boundary. Human CLI text is never authority.
+    proof = parse_signature_api(json.dumps(proof))
+    if proof['verified'] is not True:
+        raise ValueError('Native SDK API did not verify the APK')
+    if proof['signer_count'] != 1:
         raise ValueError('APK must have exactly one release signer')
-    schemes = {}
-    for line in output.splitlines():
-        if not line.startswith('Verified using'):
-            continue
-        match = re.fullmatch(r'Verified using (v1|v2|v3|v3\.1|v4) scheme \(([^\r\n]{1,64})\): (true|false)', line)
-        if match is None or match[1] in schemes:
-            raise ValueError('Unrecognized or duplicate APK signature proof')
-        label = 'JAR signing' if match[1] == 'v1' else 'APK Signature Scheme ' + match[1]
-        if match[2] != label:
-            raise ValueError('Unrecognized APK signature scheme')
-        schemes[match[1]] = match[3] == 'true'
-    modern = {scheme for scheme, verified in schemes.items() if verified and scheme in ('v2', 'v3', 'v3.1')}
+    if proof['certificate_sha256'] != [expected]:
+        raise ValueError('APK signing certificate does not match the pinned release identity')
+    modern = {scheme for scheme, verified in proof['schemes'].items() if verified}
     if not modern:
         raise ValueError('APK requires a verified v2 or v3 signature')
     leaves = binary.get('certificates', [])
@@ -182,6 +232,7 @@ def verify_release(apks: Path, certificate: Path, build_tools: Path, output: Pat
     # or copying the APK. A pin mismatch must not hide the effective manifest.
     manifest, manifest_code, manifest_error = inspect_with_sdk(
         [str(build_tools / 'aapt'), 'dump', 'badging', str(apk)])
+    api, compile_code, api_code, api_error = inspect_signature_api(apk, build_tools)
     binary_error = None
     try:
         binary = certificates.extract_certificates(apk)
@@ -195,6 +246,7 @@ def verify_release(apks: Path, certificate: Path, build_tools: Path, output: Pat
     if diagnostics is not None:
         report = public_diagnostics(signature, manifest, signature_code, manifest_code,
                                     pin['certificate_sha256'], commit, digest, binary)
+        report['sdk_api'] = {'compile_returncode': compile_code, 'returncode': api_code, 'result': api}
         report['native_packaging_passed'] = native_error is None
         report['same_apk_bytes'] = binary['apk_sha256'] == digest
         diagnostics.parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +261,11 @@ def verify_release(apks: Path, certificate: Path, build_tools: Path, output: Pat
         raise ValueError('APK bytes changed after native signature verification')
     if native_error is not None:
         raise native_error
-    verify_signature(signature, pin['certificate_sha256'], binary)
+    if api_error is not None:
+        raise api_error
+    if compile_code != 0 or api_code != 0:
+        raise ValueError('Native SDK API helper did not exit successfully')
+    verify_signature(api, pin['certificate_sha256'], binary)
     if manifest_error is not None:
         raise manifest_error
     if manifest_code != 0:
@@ -241,7 +297,8 @@ def verify_release(apks: Path, certificate: Path, build_tools: Path, output: Pat
 def latest_build_tools(sdk: Path) -> Path:
     candidates = [path for path in (sdk / 'build-tools').iterdir()
                   if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', path.name)
-                  and (path / 'apksigner').is_file() and (path / 'aapt').is_file()]
+                  and (path / 'apksigner').is_file() and (path / 'aapt').is_file()
+                  and (path / 'lib/apksigner.jar').is_file()]
     if not candidates:
         raise ValueError('No complete stable Android build-tools installation found')
     return max(candidates, key=lambda path: tuple(map(int, path.name.split('.'))))
