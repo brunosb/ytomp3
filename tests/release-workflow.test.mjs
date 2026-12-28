@@ -9,7 +9,7 @@ test('release waits for one shared native pipeline and publishes both targets at
   assert.match(workflow, /uses: \.\/\.github\/workflows\/android\.yml/)
   assert.match(workflow, /needs: native/)
   assert.match(workflow, /target_commitish: \$\{\{ github.sha \}\}/)
-  assert.match(workflow, /YToMP3-Android-ARM64-debug/)
+  assert.match(workflow, /YToMP3-Android-ARM64-release/)
   assert.match(workflow, /YToMP3-Windows-regression/)
   assert.match(workflow, /scripts\/prepare-release.py/)
   assert.match(workflow, /files: release-assets\/\*/)
@@ -57,6 +57,52 @@ test('native workflow is reusable, builds Windows on main, and does not duplicat
   assert.match(workflow, /branches: \[feat\/android\]/)
   assert.doesNotMatch(workflow, /if: github.ref != 'refs\/heads\/main'/)
   assert.match(workflow, /cargo test --lib/)
+})
+
+test('native release builds enforce the checked-in dependency lock', () => {
+  const workflow = read('../.github/workflows/android.yml')
+  assert.match(workflow, /cargo test --lib --locked/)
+  assert.match(workflow, /npm run tauri:build -- -- --locked/)
+  assert.match(workflow, /cargo fetch --locked --target aarch64-linux-android/)
+  assert.equal((workflow.match(/git diff --exit-code -- src-tauri\/Cargo.lock/g) ?? []).length, 2)
+})
+
+test('only trusted non-PR Android jobs receive the four explicitly forwarded signing secrets', () => {
+  const native = read('../.github/workflows/android.yml')
+  const caller = read('../.github/workflows/build.yml')
+  const names = ['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD']
+  const declarations = native.split('  workflow_call:\n')[1]?.split(/^permissions:/m)[0]
+  assert.ok(declarations)
+  for (const name of names) {
+    assert.match(declarations, new RegExp(`${name}:\\n\\s+required: true`))
+    assert.ok(caller.includes(name + ': ${{ secrets.' + name + ' }}'))
+  }
+  assert.doesNotMatch(caller, /secrets: inherit/)
+  const android = native.split(/^  android:\n/m)[1]?.split(/^  windows-regression:\n/m)[0]
+  assert.ok(android)
+  assert.match(android, /if: github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch'/)
+  const steps = android.split(/^      - /m).slice(1)
+  const signed = steps.find(step => step.includes('python3 scripts/build-android-release.py'))
+  assert.ok(signed)
+  for (const name of names) assert.ok(signed.includes('${{ secrets.' + name + ' }}'))
+  for (const step of steps.filter(step => step !== signed)) assert.doesNotMatch(step, /secrets\.ANDROID_/)
+  assert.match(android, /if: always\(\)[\s\S]*ytomp3-signing-/)
+  assert.doesNotMatch(android, /echo[^\n]*ANDROID_KEY|GITHUB_ENV[^\n]*ANDROID_KEY/)
+})
+
+test('Android upload is release-only and follows pinned signature manifest and Kotlin gates', () => {
+  const native = read('../.github/workflows/android.yml')
+  const steps = native.split(/^      - /m).slice(1)
+  const verification = steps.findIndex(step => step.includes('python3 scripts/verify-android-release.py'))
+  const upload = steps.findIndex(step => step.includes('name: YToMP3-Android-ARM64-release'))
+  const kotlin = steps.findIndex(step => step.includes(':tauri-plugin-mobile-download:testDebugUnitTest'))
+  assert.ok(verification > kotlin && kotlin >= 0)
+  assert.ok(upload > verification)
+  assert.match(steps[verification], /--output verified-android --commit "\$GITHUB_SHA"/)
+  assert.match(steps[upload], /path: verified-android\/\*/)
+  assert.doesNotMatch(steps[upload], /if: always|outputs\/apk/)
+  assert.doesNotMatch(native, /YToMP3-Android-ARM64-debug|npm run android:build:debug/)
+  assert.doesNotMatch(read('../.github/workflows/build.yml'), /arm64-debug\.apk|API 26\+, APK debug/)
 })
 
 test('release version agrees across package and Tauri metadata', () => {

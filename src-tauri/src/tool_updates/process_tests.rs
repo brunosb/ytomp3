@@ -133,12 +133,31 @@ fn timeout_and_output_overflow_confirm_tree_exit_before_unlock() {
 fn uncertain_cleanup_retains_lease_against_separate_process() {
     // Fault cases run in independent application processes: permanent quarantine
     // is intentionally not resettable, and must not poison parallel test owners.
-    for failure in ["termination", "accounting", "membership", "child_wait", "panic"] {
+    for failure in ["termination", "accounting", "membership", "child_wait", "panic",
+        "member_snapshot", "member_wait", "member_pending", "member_limit", "spawn_race", "missed_exit"] {
         let dir = tempfile::tempdir().unwrap();
         let mut command = fixture(dir.path(), "fault");
         command.env("YTOMP3_PROCESS_TEST_FAILURE", failure);
-        let output = process::run(&mut command, Duration::from_secs(30), 65536).unwrap();
-        assert!(output.status.success(), "{failure}: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        // Not a component run(): this supervisor must not claim an exit barrier
+        // for the fault application's unrelated, short-lived OS-lock contenders.
+        let stdout = tempfile::tempfile().unwrap();
+        let stderr = tempfile::tempfile().unwrap();
+        command.stdin(Stdio::null()).stdout(stdout.try_clone().unwrap()).stderr(stderr.try_clone().unwrap());
+        let mut child = command.spawn().unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() { break status; }
+            if start.elapsed() >= Duration::from_secs(30) {
+                let _ = child.kill(); panic!("{failure}: fault application hung");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let read = |mut file: fs::File| {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = String::new(); file.take(65536).read_to_string(&mut bytes).unwrap(); bytes
+        };
+        assert!(status.success(), "{failure}: {} {}", read(stdout), read(stderr));
         // OS teardown of the fault process is the documented recovery boundary.
         assert_eq!(separate_lease_probe(dir.path()), "acquired");
     }
@@ -163,16 +182,30 @@ fn command_keeps_environment_clear_edits_and_current_directory() {
 }
 
 fn panic_before_assignment(_: &Child) { panic!("injected unwind before assignment"); }
+fn spawn_after_snapshot(_: &Child) {
+    fs::write(root().join("spawn-request"), b"spawn").unwrap();
+    wait_file(&root().join("late-ready"));
+}
+fn exit_before_first_snapshot(child: &Child) {
+    ready(child);
+    fs::write(root().join("late-exit"), b"exit").unwrap();
+    spawn_after_snapshot(child);
+    wait_file(&root().join("late-exited"));
+}
 fn fault_case(root: &Path) {
     let failure = std::env::var("YTOMP3_PROCESS_TEST_FAILURE").unwrap();
     let lease = Lease::acquire(root, Duration::ZERO).unwrap();
     let faults = Faults {
         termination: failure == "termination", accounting: failure == "accounting" || failure == "panic",
         membership: failure == "membership", child_wait: failure == "child_wait",
+        member_snapshot: failure == "member_snapshot", member_wait: failure == "member_wait",
+        member_pending: failure == "member_pending",
+        member_limit: if failure == "member_limit" { Some(1) } else { None },
         cleanup_deadline: Some(Duration::from_millis(60)),
         before_assignment: if failure == "panic" { Some(panic_before_assignment) } else { None },
-        after_start: if failure == "panic" { None } else { Some(ready) },
-        before_cleanup: if failure == "membership" { Some(capture_live_descendant) } else { None },
+        after_start: if failure == "panic" { None } else if failure == "missed_exit" { Some(exit_before_first_snapshot) } else { Some(ready) },
+        before_cleanup: if failure == "membership" || failure == "member_pending" { Some(capture_live_descendant) } else { None },
+        after_snapshot: if failure == "spawn_race" { Some(spawn_after_snapshot) } else { None },
         ..Faults::default()
     };
     let reset = configure(root, faults);
@@ -182,13 +215,18 @@ fn fault_case(root: &Path) {
             let _ = process::run(&mut fixture(root, "tree"), Duration::from_secs(10), 65536);
         }).is_err());
     } else {
-        let error = process::run(&mut fixture(root, "tree"), Duration::from_secs(10), 65536).unwrap_err();
+        let mode = if failure == "spawn_race" || failure == "missed_exit" { "tree-race" } else { "tree" };
+        let error = process::run(&mut fixture(root, mode), Duration::from_secs(10), 65536).unwrap_err();
         assert!(error.contains("bloqueio foi preservado"), "{error}");
         match failure.as_str() {
             "termination" => assert!(error.contains("injected termination")),
             "accounting" => assert!(error.contains("injected accounting")),
             "child_wait" => assert!(error.contains("injected child wait")),
-            "membership" => assert!(error.contains("após o prazo")),
+            "membership" | "member_pending" => assert!(error.contains("após o prazo")),
+            "member_snapshot" => assert!(error.contains("injected member snapshot")),
+            "member_wait" => assert!(error.contains("injected member wait")),
+            "member_limit" => assert!(error.contains("limite de processos")),
+            "spawn_race" | "missed_exit" => assert!(error.contains("processos sem confirmação individual"), "{error}"),
             _ => unreachable!(),
         }
         if failure == "membership" {
@@ -199,6 +237,8 @@ fn fault_case(root: &Path) {
                     "real descendant and nonzero native job membership must survive the deadline");
             });
         }
+        // The descendant may or may not have finished terminating on an uncertain
+        // return. Neither state permits dropping the quarantine's strong OS lease.
     }
     assert!(start.elapsed() < Duration::from_secs(15), "cleanup must fail bounded");
     assert!(lease.check().is_err());
@@ -219,15 +259,30 @@ fn process_fixture() {
             fs::write(root.join("leaf-ready"), b"ready").unwrap();
             std::thread::sleep(Duration::from_secs(30));
         }
-        mode @ ("tree" | "tree-wait" | "tree-overflow") => {
+        "leaf-race" => {
+            fs::write(root.join("leaf-ready"), b"ready").unwrap();
+            wait_file(&root.join("spawn-request"));
+            let mut late = fixture(&root, "late-leaf").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            if root.join("late-exit").exists() {
+                assert!(late.wait().unwrap().success());
+                drop(late); // Remove the fixture's last handle before reporting the missed lifetime member.
+                fs::write(root.join("late-exited"), b"exited").unwrap();
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "late-leaf" => {
+            fs::write(root.join("late-ready"), b"ready").unwrap();
+            if !root.join("late-exit").exists() { std::thread::sleep(Duration::from_secs(30)); }
+        }
+        mode @ ("tree" | "tree-wait" | "tree-overflow" | "tree-race") => {
             fs::write(root.join("parent-started"), b"started").unwrap();
             // This child is deliberately launched immediately, outside run().
             // It inherits the parent's job and cannot escape the assignment gap.
-            let leaf = fixture(&root, "leaf").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let leaf = fixture(&root, if mode == "tree-race" { "leaf-race" } else { "leaf" }).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
             fs::write(root.join("leaf-pid"), leaf.id().to_string()).unwrap();
             wait_file(&root.join("leaf-ready"));
             if mode == "tree-overflow" { println!("{}", "x".repeat(16384)); }
-            if mode != "tree" { std::thread::sleep(Duration::from_secs(30)); }
+            if mode == "tree-wait" || mode == "tree-overflow" { std::thread::sleep(Duration::from_secs(30)); }
             drop(leaf); // Child::drop does not kill it: production runner must own the tree.
         }
         "lease" => {

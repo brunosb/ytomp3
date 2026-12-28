@@ -36,6 +36,12 @@ test('Android setup explicitly avoids the removed legacy tools package', () => {
   assert.match(workflow, /uses: android-actions\/setup-android@v3\s+with:\s+packages: platform-tools/)
 })
 
+test('published Android builds use release while debug remains an explicit local command', () => {
+  const pkg = readJson('../package.json')
+  assert.equal(pkg.scripts['android:build'], 'tauri android build --apk --target aarch64 --ci')
+  assert.equal(pkg.scripts['android:build:debug'], 'tauri android build --debug --apk --target aarch64 --ci')
+})
+
 test('generated Gradle host can invoke the conventional npm tauri entrypoint', () => {
   const pkg = readJson('../package.json')
   assert.equal(pkg.scripts.tauri, 'tauri')

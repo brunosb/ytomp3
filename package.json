@@ -19,7 +19,8 @@
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "android:init": "tauri android init --ci && node scripts/prepare-android.mjs",
     "android:dev": "tauri android dev",
-    "android:build": "tauri android build --debug --apk --target aarch64 --ci"
+    "android:build": "tauri android build --apk --target aarch64 --ci",
+    "android:build:debug": "tauri android build --debug --apk --target aarch64 --ci"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

@@ -13,6 +13,10 @@ src-tauri/gen
 *.aab
 *.jks
 *.keystore
+*.p12
+*.pfx
+key.properties
+keystore.properties
 local.properties
 __pycache__/
 *.pyc

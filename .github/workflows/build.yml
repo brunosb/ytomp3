@@ -19,6 +19,11 @@ concurrency:
 jobs:
   native:
     uses: ./.github/workflows/android.yml
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     permissions:
       contents: read
 
@@ -40,7 +45,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@v4
         with:
-          name: YToMP3-Android-ARM64-debug
+          name: YToMP3-Android-ARM64-release
           path: incoming/android
       - uses: actions/download-artifact@v4
         with:
@@ -68,10 +73,10 @@ jobs:
           name: YToMP3 v${{ steps.version.outputs.version }}
           generate_release_notes: true
           body: |
-            Instalador Windows e APK de teste Android ARM64 da mesma revisão.
+            Instalador Windows e APK Android ARM64 release assinado da mesma revisão.
             O motor yt-dlp é consultado e atualizado automaticamente antes das operações.
 
-            Android: API 26+, APK debug; pode exigir desinstalar uma versão de teste anterior por diferença de assinatura.
+            Android: API 26+, APK release com assinatura permanente verificada; a migração de um APK debug exige desinstalar a versão anterior por diferença de assinatura.
             A execução em aparelho físico continua pendente. Compatibilidade completa com páginas de 16 KB não é garantida devido às bibliotecas WebP do FFmpeg.
           files: release-assets/*
           fail_on_unmatched_files: true

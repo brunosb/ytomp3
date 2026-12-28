@@ -1,0 +1,3 @@
+# Detached signatures authenticate exact bytes, including line endings.
+src-tauri/src/tool_updates/test-data/SHA2-256SUMS -text
+src-tauri/src/tool_updates/test-data/SHA2-256SUMS.sig -text

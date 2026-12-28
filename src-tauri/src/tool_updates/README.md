@@ -69,12 +69,26 @@ reqwest 0.12. New dependency resolution must be written into
   quoting, environment inheritance/clearing/edits, current-directory handling and
   explicit stdin/null + stdout/stderr capture handles; no shell is introduced.
 - Every exit path explicitly finishes cleanup while the OS lease is owned.
-  Successful finish requires both a reaped direct child and Job Object accounting
-  reporting **zero active processes**, after tree termination. Accounting errors,
-  termination errors, child-observation errors and a still-nonempty job after the
-  2-second cleanup deadline are failures, not evidence of exit. Errors reach the
-  caller even when the original process exited successfully.
-- On uncertain cleanup the process/job/primary-thread handles and shared OS lease
+  Windows retains non-inheritable `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`
+  member handles from complete `JobObjectBasicProcessIdList` snapshots while
+  polling and immediately **before** termination. `IsProcessInJob` verifies each
+  opened identity; no unrelated process is killed by PID. Snapshot truncation,
+  failed opens/membership checks and the 4096 lifetime-process/handle cap fail
+  closed. An observation error is sticky: a later empty list cannot repair it.
+  Cleanup still attempts job termination if capture failed.
+- Successful finish requires a reaped direct child, **zero active processes**,
+  and `WaitForSingleObject(member, 0) == WAIT_OBJECT_0` for **every retained member**.
+  One shared 2-second cleanup wait deadline applies, not a fresh timeout per
+  handle. Accounting, termination and wait errors, or any unsignaled member at
+  the deadline, are failures even when the direct parent exited successfully.
+  The final accounting/coverage read follows the handle waits, so known creators
+  are already signaled before the last check for a racing process admission.
+  `TotalProcesses` must equal the direct assigned child plus retained identities:
+  a spawn racing the final snapshot/termination, or a short-lived process missed
+  between polls, leaves an unproven lifetime member and quarantines rather than
+  releasing the lease. This is deliberately conservative: even an otherwise
+  harmless missed subprocess can require application restart.
+- On uncertain cleanup the process/job/primary-thread/**all member** handles and shared OS lease
   move into a permanent in-process quarantine owner. They are deliberately not
   dropped or unlocked until application restart (there is no unbounded blocking
   cleanup thread). Subsequent work fails closed with a restart message; probe
@@ -94,6 +108,28 @@ reqwest 0.12. New dependency resolution must be written into
   lease as above. This is **not** a production Unix containment guarantee:
   descendants can escape a Unix process group via `setsid`/`setpgid`. Only the
   Windows Job Object path is supported for production tree ownership here.
+
+### Why job-empty is not the exit barrier
+
+The actual Windows native run `52310371814` on source `4722ee9` observed a reaped
+direct parent and `ActiveProcesses == 0`, but the independently captured real
+descendant handle still returned `WAIT_TIMEOUT` immediately after `run()` returned
+in both normal-exit/fast-descendant regressions. Those assertions correctly caught
+a termination-accounting versus process-signaling gap; they are not relaxed or
+changed into eventual after-return waits.
+
+Microsoft documents that
+[`TerminateJobObject`](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-terminatejobobject)
+acts as if `TerminateProcess` were called on each member, and that
+[`TerminateProcess`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)
+is asynchronous when called externally: an individual process-handle wait is the
+completion witness. The
+[`PID list`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list)
+describes current members, whereas
+[`TotalProcesses`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information)
+includes terminated lifetime members. Therefore capture must precede termination,
+all captured handles must survive the wait/quarantine, and lifetime-count coverage
+must reject unseen members instead of treating an empty post-kill list as proof.
 
 ## Tests
 
@@ -123,8 +159,13 @@ thread's suspend count at a deliberately widened pre-assignment hook, then launc
 a fast descendant. They observe a live descendant after normal parent exit and
 prove its handle is signaled before unlock, including timeout/output overflow.
 Isolated subprocess fault tests inject termination/accounting/child-wait failures,
-nonzero membership beyond a shortened cleanup deadline and an unwind before
-assignment. They drop the ordinary lease owner and prove a **separate process**
+nonzero membership beyond a shortened cleanup deadline, member-snapshot/wait
+errors, an unsignaled-member observation, handle-cap exhaustion and an unwind
+before assignment. Real fixture descendants also spawn **after** the final snapshot
+or spawn/exit **before** the first snapshot to prove lifetime-coverage uncertainty
+cannot unlock. The outer fault-test supervisor uses a bounded raw child wait, not
+a component `run()`, so it does not claim lifetime coverage of the fault app's
+unrelated short-lived lease contenders. Tests drop the ordinary lease owner and prove a **separate process**
 still cannot take the OS lease, while later execution fails closed; application
 process exit restores acquisition. Environment clearing/edits, quoted/backslash/
 Unicode argv and Unicode/space current-directory behavior are also covered. The

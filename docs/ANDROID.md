@@ -12,13 +12,13 @@
 
 O escopo é o mesmo do desktop: um link de vídeo por operação, extração do áudio em MP3, seleção do destino e processamento no próprio dispositivo. Não há servidor de conversão, login, DRM, fila de playlists ou download do vídeo completo.
 
-## APK de teste
+## APK release assinado
 
-O workflow **Android APK and desktop regression** gera um APK **debug ARM64** para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-debug`, com retenção de sete dias. O workflow reutilizável também é chamado por **Build installer and Android release**, que aguarda os testes e as duas compilações e publica o APK junto do instalador Windows na mesma Release/tag. A publicação acontece na `main` ou mediante execução manual com `publish=true`; uma validação comum de feature branch não publica. Nenhum desses fluxos publica na Play Store.
+O workflow **Android APK and desktop regression** gera um APK **release ARM64**, não depurável e assinado com identidade permanente PKCS12, para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-release`, com retenção de sete dias. O workflow reutilizável também é chamado por **Build installer and Android release**, que aguarda os testes e as duas compilações e publica o APK junto do instalador Windows na mesma Release/tag. A publicação acontece na `main` ou mediante execução manual com `publish=true`; uma validação comum de feature branch não publica. Nenhum desses fluxos publica na Play Store.
 
-No celular, use o [download direto do APK da última Release](https://github.com/brunosb/ytomp3/releases/latest/download/YToMP3-Android-arm64-debug.apk): não é ZIP nem exige navegar nos artefatos do Actions. Os artefatos temporários continuam disponíveis como alternativa de validação.
+No celular, use o [download direto do APK da última Release](https://github.com/brunosb/ytomp3/releases/latest/download/YToMP3-Android-arm64.apk): não é ZIP nem exige navegar nos artefatos do Actions. Os artefatos temporários continuam disponíveis como alternativa de validação.
 
-Instale o `.apk` baixado diretamente da Release; se optar pelo artefato do GitHub Actions, extraia o ZIP antes. O Android pode solicitar autorização para instalar aplicativos dessa origem. Este APK serve para validação, não é uma distribuição de produção com identidade de assinatura permanente. APKs debug de runners diferentes podem ter assinaturas diferentes: uma atualização poderá exigir desinstalar a versão de teste anterior.
+Instale o `.apk` baixado diretamente da Release; se optar pelo artefato do GitHub Actions, extraia o ZIP antes. O Android pode solicitar autorização para instalar aplicativos dessa origem. O arquivo publicado tem assinatura permanente conferida contra `src-tauri/android-signing-certificate.json`. A migração de um APK debug anterior (inclusive 0.1.2/0.1.3) exige desinstalá-lo uma vez por diferença de assinatura; isso remove os dados locais e exige escolher a pasta novamente. Releases posteriores mantêm a chave e precisam de versão maior: a CI verifica `versionName` e o `versionCode` derivado pelo Tauri (`major * 1000000 + minor * 1000 + patch`; 0.1.3 corresponde a 1003). Não reutilize a mesma versão para uma atualização. Ser release assinado não comprova execução no aparelho nem prontidão para produção.
 
 Ao abrir:
 
@@ -40,7 +40,9 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 npm run build:ui
 npm run android:init
 npm run android:dev
-# APK de teste ARM64, sem precisar de emulador:
+# Debug ARM64 local, sem assinatura release e nunca publicado:
+npm run android:build:debug
+# Release ARM64: requer as quatro variáveis Gradle de assinatura descritas abaixo:
 npm run android:build
 ```
 
@@ -53,17 +55,36 @@ cd src-tauri/gen/android
 ./gradlew :tauri-plugin-mobile-download:testDebugUnitTest --no-daemon --max-workers=2
 ```
 
+## Assinatura e CI
+
+O repositório usa exatamente quatro secrets, obrigatórios no workflow reutilizável e repassados explicitamente pelo chamador:
+
+- `ANDROID_KEYSTORE_BASE64`: conteúdo base64, em uma linha, do keystore **PKCS12** persistente (`.p12`), não uma chave debug gerada por runner.
+- `ANDROID_KEYSTORE_PASSWORD`: senha do keystore.
+- `ANDROID_KEY_ALIAS`: alias da chave (`ytomp3`).
+- `ANDROID_KEY_PASSWORD`: senha da chave.
+
+Não registre valores no Git, logs, propriedades Gradle ou `GITHUB_ENV`. O backup permanente da chave e das senhas fica fora do repositório, sob controle do responsável; perdê-lo quebra a identidade das atualizações. O JSON de certificado no Git contém somente fingerprint SHA-256 público, alias e tipo de keystore; atualizá-lo é uma mudança de identidade a revisar, não um mecanismo de fallback.
+
+Somente o passo de build no job Android confiável recebe os secrets; PRs, inclusive forks, não executam esse job e não recebem a chave. Os testes de contrato e a regressão Windows continuam nos PRs. Em pushes/execuções manuais autorizados, `scripts/build-android-release.py` exige os quatro secrets, decodifica o arquivo em uma subpasta privada de `RUNNER_TEMP` (pasta 0700, arquivo 0600), passa ao processo de build `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD` e remove o arquivo em `finally`. Um passo `always()` remove resíduos em caso de interrupção. Nada disso é exportado para os passos seguintes.
+
+Para release local, forneça essas quatro variáveis Gradle com `ANDROID_KEYSTORE_PATH` apontando ao `.p12`; o comando `npm run android:build` usa a variante release por padrão. Sem assinatura completa o Gradle recusa tarefas release; não há fallback para chave debug ou publicação de APK não assinado. `npm run android:build:debug` continua disponível sem essa chave para desenvolvimento local.
+
+Antes do upload, `scripts/verify-android-release.py` exige um único APK release, executa `apksigner verify --verbose --print-certs`, compara o certificado ao fingerprint público e verifica via `aapt dump badging` que o aplicativo não é depurável/test-only, tem identidade/versão esperadas, API mínima 26 e ABI ARM64. Também executa a inspeção nativa de `verify-apk.py`. Só então copia os bytes para `verified-android/YToMP3-Android-arm64.apk` e grava `android-verification.json` com SHA-256, identidade, variante e revisão fonte.
+
+O empacotador da Release exige esse comprovante, o mesmo SHA de origem, fingerprint e hash dos bytes recebidos; não renomeia um APK debug para fingir release. `build-info.json` registra a variante release, a assinatura verificada e os hashes dos dois instaladores; `SHA256SUMS.txt` confere os downloads. Os gates das duas plataformas, a verificação da tag e o mutex global de publicação continuam obrigatórios. O APK direto da Release não é ZIP e não expira com os artefatos temporários do Actions.
+
 ## Validação e limites
 
 Os testes de contrato cobrem roteamento, validação de URL, destino, cancelamento do seletor e distinção entre início e conclusão do serviço. Os testes de configuração verificam isolamento dos recursos Windows. O teste de renderização verifica a estrutura acessível da interface; não é um teste de dispositivo.
 
-`scripts/verify-apk.py` confere integridade do ZIP, presença das bibliotecas ARM64 e ausência de executáveis Windows. A CI também verifica a assinatura com `apksigner`. Isso comprova empacotamento, não a execução no aparelho.
+`scripts/verify-apk.py` confere integridade do ZIP, presença das bibliotecas ARM64 e ausência de executáveis Windows. A CI bloqueia o upload sem assinatura correspondente ao certificado permanente e sem manifesto release não depurável. Os testes Kotlin `testDebugUnitTest` continuam sendo executados independentemente da variante do APK publicado. Isso comprova os gates de empacotamento, não a execução no aparelho.
 
 Antes de considerar a versão pronta para distribuição, validar em aparelho real: MP3 reproduzível de conteúdo próprio/autorizado, pasta persistente após reabertura, tela bloqueada, rede interrompida, falta de espaço, revogação do acesso à pasta e encerramento do processo pelo sistema. A compatibilidade do extrator com o YouTube exige manutenção independente da interface.
 
 ### Limite conhecido: aparelhos com páginas de 16 KB
 
-A verificação do APK exige alinhamento de 16 KB nos executáveis ARM64 principais, incluindo a biblioteca Rust. Entretanto, a inspeção dos arquivos internos do FFmpeg 0.18.1 encontrou cinco bibliotecas WebP ainda alinhadas a 4 KB (`libsharpyuv`, `libwebpdecoder`, `libwebp`, `libwebpdemux`, `libwebpmux`). A compatibilidade completa com aparelhos de 16 KB permanece pendente e não é garantida por este APK de teste. Corrigir essas bibliotecas de terceiros e validar no aparelho é uma etapa adicional; o alinhamento da biblioteca Rust, sozinho, não resolve essa dependência.
+A verificação do APK exige alinhamento de 16 KB nos executáveis ARM64 principais, incluindo a biblioteca Rust. Entretanto, a inspeção dos arquivos internos do FFmpeg 0.18.1 encontrou cinco bibliotecas WebP ainda alinhadas a 4 KB (`libsharpyuv`, `libwebpdecoder`, `libwebp`, `libwebpdemux`, `libwebpmux`). A compatibilidade completa com aparelhos de 16 KB permanece pendente e não é garantida por este APK release. Corrigir essas bibliotecas de terceiros e validar no aparelho é uma etapa adicional; o alinhamento da biblioteca Rust, sozinho, não resolve essa dependência.
 
 O pipeline de Release agora reutiliza a verificação e as compilações Android/Windows, evitando builds independentes que publiquem arquivos de revisões diferentes. A `main` só muda mediante integração explícita; uma Release manual pode apontar para a revisão testada de uma feature branch sem fazer merge na `main`.
 

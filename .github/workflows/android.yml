@@ -7,6 +7,15 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
 
 permissions:
   contents: read
@@ -32,6 +41,8 @@ jobs:
       - run: npm run build:ui
 
   android:
+    # PRs (including forks) run contract/Windows checks but never receive a release key.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -56,6 +67,8 @@ jobs:
         with:
           targets: aarch64-linux-android
       - run: npm ci
+      - name: Verify locked Android dependency graph
+        run: cargo fetch --locked --target aarch64-linux-android --manifest-path src-tauri/Cargo.toml
       - name: Prepare NDK
         shell: bash
         run: |
@@ -68,22 +81,31 @@ jobs:
         run: |
           sdk_package=$(python3 scripts/android-sdk-package.py src-tauri/gen/android/app/build.gradle.kts)
           sdkmanager --install "$sdk_package"
-      - name: Build installable ARM64 debug APK
-        run: npm run android:build
+      - name: Build signed ARM64 release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python3 scripts/build-android-release.py
+      - name: Remove any interrupted signing material
+        if: always()
+        shell: bash
+        run: find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ytomp3-signing-*' -exec rm -rf -- {} +
+      - name: Require unchanged Android dependency lock
+        run: git diff --exit-code -- src-tauri/Cargo.lock
       - name: Native Kotlin unit tests
         working-directory: src-tauri/gen/android
         run: ./gradlew :tauri-plugin-mobile-download:testDebugUnitTest --no-daemon --max-workers=2
-      - name: Verify APK signature and required native libraries
+      - name: Verify pinned release signature, non-debuggable manifest and native libraries
         shell: bash
-        run: |
-          python3 scripts/verify-apk.py src-tauri/gen/android/app/build/outputs/apk
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
-          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$build_tools/apksigner" verify --verbose "$apk"
+        run: >-
+          python3 scripts/verify-android-release.py src-tauri/gen/android/app/build/outputs/apk
+          --output verified-android --commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
-          name: YToMP3-Android-ARM64-debug
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          name: YToMP3-Android-ARM64-release
+          path: verified-android/*
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -118,8 +140,10 @@ jobs:
       - run: npm run build:ui
       - name: Test Windows updater and runtime selection
         working-directory: src-tauri
-        run: cargo test --lib
-      - run: npm run tauri:build
+        run: cargo test --lib --locked
+      - run: npm run tauri:build -- -- --locked
+      - name: Require unchanged Windows dependency lock
+        run: git diff --exit-code -- src-tauri/Cargo.lock
       - uses: actions/upload-artifact@v4
         with:
           name: YToMP3-Windows-regression
