@@ -1,102 +1,16 @@
-name: Build installer and Android release
+name: Windows Job Object diagnostic probe
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish selected targets from this exact revision after all selected checks pass
-        type: boolean
-        default: false
-      targets:
-        description: Platforms to build and validate (Android-only delivery must be explicitly selected)
-        type: choice
-        default: both
-        options: [both, android]
-
 permissions:
   contents: read
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  native:
-    uses: ./.github/workflows/android.yml
-    with:
-      targets: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'both' }}
-    secrets:
-      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-    permissions:
-      contents: read
-
-  publish:
-    needs: native
-    concurrency:
-      group: release-publication
-      cancel-in-progress: false
-    if: >-
-      needs.native.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish == true))
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'both' }}
-    permissions:
-      contents: write
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-      - uses: actions/download-artifact@v4
-        with:
-          name: YToMP3-Android-ARM64-release
-          path: incoming/android
-      - uses: actions/download-artifact@v4
-        if: env.RELEASE_TARGETS == 'both'
-        with:
-          name: YToMP3-Windows-regression
-          path: incoming/windows
-      - name: Read package version
-        id: version
-        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-      - name: Prepare selected release assets and checksums
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        shell: bash
-        run: |
-          windows_args=()
-          if [[ "$RELEASE_TARGETS" == both ]]; then
-            windows_args=(--windows incoming/windows)
-          fi
-          python3 scripts/prepare-release.py --targets "$RELEASE_TARGETS" \
-          --android incoming/android "${windows_args[@]}" \
-          --output release-assets --version "$VERSION" --commit "$GITHUB_SHA"
-      - name: Refuse replacing different source or retaining out-of-scope release assets
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/verify-release-target.py --version "$VERSION" --commit "$GITHUB_SHA" --assets release-assets
-      - name: Publish selected verified targets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: YToMP3 v${{ steps.version.outputs.version }}
-          generate_release_notes: true
-          body: |
-            ${{ env.RELEASE_TARGETS == 'android' && 'Escopo Android apenas — APK ARM64 release assinado. Windows adiado; o instalador anterior permanece na Release v0.1.2 sem alteração, e o Windows desta revisão não foi validado nem incluído.' || 'Escopo Android e Windows — instalador Windows e APK Android ARM64 release assinado da mesma revisão, após os testes e builds das duas plataformas.' }}
-            O motor yt-dlp é consultado e atualizado automaticamente antes das operações.
-
-            Android: API 26+, APK release com assinatura permanente verificada; a migração de um APK debug exige desinstalar a versão anterior por diferença de assinatura.
-            A execução em aparelho físico continua pendente. Compatibilidade completa com páginas de 16 KB não é garantida devido às bibliotecas WebP do FFmpeg.
-          files: release-assets/*
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
-          make_latest: true
+          persist-credentials: false
+      - name: Probe native process creation and job accounting
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+        run: ./scripts/windows-job-probe.ps1
