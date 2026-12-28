@@ -1,19 +1,34 @@
-use std::{fs, path::PathBuf, thread, time::Duration};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+fn paths(app: &AppHandle) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("yt-dlp-updates");
+    let bundled = app.path().resource_dir().map_err(|e| e.to_string())?.join("bin/yt-dlp.exe");
+    Ok((root, bundled))
+}
+
+pub fn prepare_for_download(app: &AppHandle) -> Result<crate::tool_updates::Prepared, String> {
+    let (root, bundled) = paths(app)?;
+    let prepared = crate::tool_updates::prepare(&root, &bundled, false)?;
+    if let Some(warning) = &prepared.warning {
+        eprintln!("{warning}");
+        // The completion/error text also includes this warning; the event is an optional UI hook.
+        let _ = app.emit("tool-update-warning", warning);
+    }
+    Ok(prepared)
+}
 
 pub fn start_update(app: AppHandle) {
-  thread::spawn(move || {
-    let _ = update(&app);
-  });
-}
-fn update(app: &AppHandle) -> Result<(), String> {
-  let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?; fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-  let client = reqwest::blocking::Client::builder().user_agent("YToMP3").timeout(Duration::from_secs(45)).build().map_err(|e| e.to_string())?;
-  let release: serde_json::Value = client.get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest").send().map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
-  let tag = release["tag_name"].as_str().ok_or("Versão do yt-dlp indisponível")?;
-  let marker = root.join("yt-dlp.version"); if fs::read_to_string(&marker).ok().as_deref() == Some(tag) && root.join("yt-dlp.exe").is_file() { return Ok(()) }
-  let url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/yt-dlp.exe");
-  let bytes = client.get(url).send().map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
-  if bytes.len() < 100_000 { return Err("Download do yt-dlp inválido".into()) }
-  let temp = root.join("yt-dlp.exe.tmp"); fs::write(&temp, &bytes).map_err(|e| e.to_string())?; fs::rename(temp, root.join("yt-dlp.exe")).map_err(|e| e.to_string())?; fs::write(marker, tag).map_err(|e| e.to_string())?; Ok(())
+    std::thread::spawn(move || {
+        let result = paths(&app).and_then(|(root, bundled)| crate::tool_updates::prepare(&root, &bundled, true));
+        match result {
+            Ok(prepared) => if let Some(warning) = prepared.warning {
+                eprintln!("Atualização inicial: {warning}");
+                let _ = app.emit("tool-update-warning", warning);
+            },
+            Err(error) => {
+                eprintln!("Atualização inicial do yt-dlp não concluída: {error}");
+                let _ = app.emit("tool-update-warning", error);
+            }
+        }
+    });
 }

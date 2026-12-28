@@ -43,9 +43,11 @@ io.github.junkfood02.youtubedl-android:library:0.18.1
 io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1
 ```
 
-Upstream tag `0.18.1` is commit `d725d5c9a18c3a99a13ee0308bf78275dc310760`. This plugin uses `YoutubeDL.init(context)` and `FFmpeg.init(context)` only to unpack the pinned runtimes; it does NOT call upstream execute/cancel. Its own positional argument list includes the bundled QuickJS path via `--js-runtimes quickjs:.../libqjs.so` and the exact FFmpeg executable path. No separate system Node/Deno installation or `--remote-components` option is needed for this pinned bundle.
+Upstream tag `0.18.1` is commit `d725d5c9a18c3a99a13ee0308bf78275dc310760`. `YoutubeDL.init(context)` and `FFmpeg.init(context)` unpack the pinned native runtimes; upstream execute/cancel and the wrapper's destructive `updateYoutubeDL` are NOT used. Before **every user-initiated job**, a process-wide gate checks GitHub's latest stable yt-dlp release, verifies its portable Python zipapp against the official SHA-256 manifest (and GitHub asset digest when present), stages and probes it with the packaged Python, then atomically replaces only the extractor. The gate stays held through the actual download/conversion/export. A failed/offline/timed-out update retains the working extractor and carries an actionable **latest not verified** warning through progress and terminal status. No successful check is cached across jobs.
 
-**Runtime provenance checked without downloading native archives:** HTTP range reads of the bundled ZIP central directories, plus the tiny version-source entries, verified Python `python3.12/` paths, yt-dlp `2025.11.12`, `yt_dlp_ejs` `0.3.1`, and both EJS solver JavaScript files. Upstream's Python bump commit is `ed17169174832cbdd3839f7f5d5b35c9cc72e85f` (Python 3.12.11); its older README saying Python 3.8 is stale. This is a pinned 2025 extractor snapshot, not a claim that extraction still works against every current YouTube change. There is deliberately no executable self-update or hidden background download. Ship reviewed dependency/runtime updates in an APK.
+The same positional download command explicitly enables the packaged QuickJS via `--js-runtimes quickjs:.../libqjs.so`, `--remote-components ejs:github`, and the exact FFmpeg executable path. Current zipapps include newer EJS; if a Python-package solver is incompatible/missing, yt-dlp may fetch its version-matched official EJS solver and verify its pinned hashes. No system Node/Deno, Windows executable, JS verification bypass or native dependency bump is introduced. See [tests/UPDATE_DESIGN.md](tests/UPDATE_DESIGN.md) for the updater audit, timeout/atomicity model and remaining device gates.
+
+**Bootstrap runtime provenance checked without downloading native archives:** HTTP range reads of the bundled ZIP central directories, plus the tiny version-source entries, verified Python `python3.12/` paths, yt-dlp `2025.11.12`, `yt_dlp_ejs` `0.3.1`, and both EJS solver JavaScript files. Upstream's Python bump commit is `ed17169174832cbdd3839f7f5d5b35c9cc72e85f` (Python 3.12.11); its older README saying Python 3.8 is stale. These identify the fallback bundled with the APK, not a permanent extractor pin. Only the portable extractor/EJS are updateable at job time; Python, QuickJS and FFmpeg still require reviewed APK updates. There is no scheduled/hidden background update. Updating yt-dlp is not evidence that any particular HTTP 403 or current extraction issue is fixed.
 
 Published AAR central directories independently verified these **exact ARM64 basenames**:
 
@@ -66,7 +68,7 @@ Stop/timeout interrupts the worker; the worker itself sends group TERM, escalate
 
 ### Remaining release gates
 
-- Compile Rust/Kotlin and run the JVM suite remotely. No native compiler/JDK/SDK exists in the local environment; source guards are NOT compilation evidence.
+- Compile Rust/Kotlin and run the full JVM suite in the generated Android Gradle project. The SDK-independent update tests have executed remotely (see below); that is NOT native compilation evidence. No native compiler/JDK/SDK was installed locally.
 - Verify extraction/conversion/export with an explicitly authorized, non-protected test clip on a real ARM64 device, including SAF cancellation/revocation, a failed provider, notification denial, duplicate starts, Stop, app backgrounding, process kill and reload. No remote media was used here.
 - Verify current runtime/extractor compatibility, APK install behavior, FFprobe discovery and native-library 16-KiB alignment/device support. Maven availability does not prove these.
 - Verify the process-group protocol on actual supported Android versions/OEMs, including Stop during QuickJS/FFmpeg work, Android timeouts and process death. The local Linux harness exercises the exact static shell script and real group signals; it is not evidence of Android SELinux/toybox behavior, Kotlin execution or extraction compatibility.
@@ -82,7 +84,13 @@ PYTHONDONTWRITEBYTECODE=1 python -m unittest discover \
   -s src-tauri/plugins/tauri-plugin-mobile-download/tests -v
 ```
 
-Kotlin/JUnit behavior tests under `android/src/test/java/com/bruno/ytomp3/download/` cover policy, failed-export/folder/grant transitions, conversion events and the actual SDK-independent process runner. Runner tests use harmless Linux commands plus injectable launch paths/signals; they skip on non-Linux hosts. These Kotlin tests were not executed locally. In the Tauri-generated Android Gradle project, the conventional plugin module exposes:
+Kotlin/JUnit behavior tests under `android/src/test/java/com/bruno/ytomp3/download/` cover policy, failed-export/folder/grant transitions, conversion events, updater transactions/exclusion/fallback/cancel, and the actual SDK-independent process runner. `RuntimeUpdateTest`'s 9 methods have compiled/executed remotely against the actual update coordinator using injected adapters. Optional SDK-free reproduction (uploads only these two public Kotlin files to JetBrains' compiler service):
+
+```sh
+python src-tauri/plugins/tauri-plugin-mobile-download/tests/run_kotlin_checks.py --remote
+```
+
+Other Kotlin tests, including the new updater process deadline/reap/retry case, still require the full JVM suite. Runner tests use harmless Linux commands plus injectable launch paths/signals and skip on non-Linux hosts. In the Tauri-generated Android Gradle project, the conventional plugin module exposes:
 
 ```sh
 ./gradlew :tauri-plugin-mobile-download:testDebugUnitTest --no-daemon

@@ -30,7 +30,9 @@ internal class ProcessGroupRunner(
         private set
 
     fun execute(command: List<String>, environment: Map<String, String>, directory: File,
-                stopped: AtomicBoolean, onLine: (String) -> Unit) {
+                stopped: AtomicBoolean, timeoutMs: Long = 30L * 60L * 1000L, onLine: (String) -> Unit) {
+        require(timeoutMs in 1..(30L * 60L * 1000L))
+        val executionDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         check(safeToClean) { "Previous engine termination is unconfirmed." }
         checkRunning(stopped)
         val pidFile = File(directory, ".engine-session")
@@ -52,6 +54,7 @@ internal class ProcessGroupRunner(
             var pid: Int? = null
             while (System.nanoTime() < deadline) {
                 checkRunning(stopped)
+                checkDeadline(executionDeadline, timeoutMs)
                 pid = if (pidFile.isFile) pidFile.readText().trim().toIntOrNull() else null
                 if (pid != null) break
                 if (!root.isAlive) throw IOException("Session launcher exited before handshake: ${drain.tail()}")
@@ -62,14 +65,17 @@ internal class ProcessGroupRunner(
             verifyGroup(sessionPid)
             group = sessionPid
             checkRunning(stopped)
+            checkDeadline(executionDeadline, timeoutMs)
             root.outputStream.write("GO\n".toByteArray(Charsets.US_ASCII))
             root.outputStream.flush()
             root.outputStream.close()
             while (!root.waitFor(100, TimeUnit.MILLISECONDS)) {
                 checkRunning(stopped)
+                checkDeadline(executionDeadline, timeoutMs)
                 drain.failure.get()?.let { throw IOException("Engine output reader failed.", it) }
             }
             checkRunning(stopped)
+            checkDeadline(executionDeadline, timeoutMs)
             exit = root.exitValue()
         } finally {
             // Interrupts request cancellation, NEVER short-circuit termination/reaping.
@@ -96,6 +102,10 @@ internal class ProcessGroupRunner(
         // PID/PGID IDs share the kernel namespace: this cannot identify an unrelated group.
         // Unlike Os.getpgid (hidden on Android), kill is a public API on all supported devices.
         check(signals.exists(pid)) { "setsid did not establish an owned process group; refusing execution." }
+    }
+
+    private fun checkDeadline(deadline: Long, timeoutMs: Long) {
+        if (System.nanoTime() >= deadline) throw IOException("Engine operation timed out after ${timeoutMs}ms.")
     }
 
     private fun checkRunning(stopped: AtomicBoolean) {

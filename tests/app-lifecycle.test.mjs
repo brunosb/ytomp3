@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { build } from 'esbuild'
 import { createElement } from 'react'
 import { act, create } from 'react-test-renderer'
+import { createDownloadClient } from '../src/download-client.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const result = await build({
@@ -144,6 +145,45 @@ test('desktop retains awaited completion and error behavior without Android poll
   assert.match(text(root.findByProps({ role: 'status' })), /Falha desktop/)
   await tick(t, 60000)
   assert.equal(queries, 1)
+})
+
+test('mounted desktop App displays the real client native success warning without polling', async t => {
+  const pending = deferred()
+  const warning = 'Tudo pronto! O MP3 foi salvo. Aviso offline: atualização indisponível; versão instalada utilizada.'
+  const failure = new Error('Falha desktop. Aviso offline: atualização indisponível.')
+  const calls = []
+  let starts = 0
+  const client = createDownloadClient('desktop', {
+    invoke: async (command, args) => {
+      calls.push([command, args])
+      if (command === 'get_download_folder') return '/Music'
+      assert.equal(command, 'download_mp3', 'desktop must not call Android status polling')
+      if (++starts === 1) return pending.promise
+      throw failure
+    },
+    chooseDesktopFolder: async () => null,
+  })
+  const { root } = await mount(t, client)
+  const enter = async () => act(async () => { root.findByProps({ id: 'video-url' }).props.onChange({ target: { value: 'https://youtu.be/owned' } }) })
+  await enter()
+  let completion
+  await act(async () => { completion = downloadButton(root).props.onClick() })
+  assert.equal(downloadButton(root).props.disabled, true)
+  assert.doesNotMatch(text(root.findByProps({ role: 'status' })), /Aviso offline/)
+  await act(async () => { pending.resolve(warning); await completion })
+  assert.equal(text(root.findByProps({ role: 'status' })), warning)
+  assert.equal(downloadButton(root).props.disabled, false)
+  assert.equal(root.findByProps({ id: 'video-url' }).props.value, '')
+  await enter()
+  await act(async () => { await downloadButton(root).props.onClick() })
+  assert.equal(text(root.findByProps({ role: 'status' })), String(failure))
+  assert.equal(downloadButton(root).props.disabled, false)
+  await tick(t, 60000)
+  assert.deepEqual(calls, [
+    ['get_download_folder', undefined],
+    ['download_mp3', { url: 'https://youtu.be/owned', outputDir: '/Music' }],
+    ['download_mp3', { url: 'https://youtu.be/owned', outputDir: '/Music' }],
+  ])
 })
 
 test('lost native start acknowledgement reconciles the service rather than assuming it stopped', async t => {

@@ -14,9 +14,11 @@ O escopo é o mesmo do desktop: um link de vídeo por operação, extração do 
 
 ## APK de teste
 
-O workflow **Android APK and desktop regression** gera um APK **debug ARM64** para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-debug`, com retenção de sete dias. Ele não publica release nem altera a Play Store.
+O workflow **Android APK and desktop regression** gera um APK **debug ARM64** para Android 8/API 26 ou superior. O artefato se chama `YToMP3-Android-ARM64-debug`, com retenção de sete dias. O workflow reutilizável também é chamado por **Build installer and Android release**, que aguarda os testes e as duas compilações e publica o APK junto do instalador Windows na mesma Release/tag. A publicação acontece na `main` ou mediante execução manual com `publish=true`; uma validação comum de feature branch não publica. Nenhum desses fluxos publica na Play Store.
 
-Baixe e extraia o artefato do GitHub Actions e instale o `.apk` no aparelho. O Android pode solicitar autorização para instalar aplicativos dessa origem. Este APK serve para validação, não é uma distribuição de produção com identidade de assinatura permanente. APKs debug de runners diferentes podem ter assinaturas diferentes: uma atualização poderá exigir desinstalar a versão de teste anterior.
+No celular, use o [download direto do APK da última Release](https://github.com/brunosb/ytomp3/releases/latest/download/YToMP3-Android-arm64-debug.apk): não é ZIP nem exige navegar nos artefatos do Actions. Os artefatos temporários continuam disponíveis como alternativa de validação.
+
+Instale o `.apk` baixado diretamente da Release; se optar pelo artefato do GitHub Actions, extraia o ZIP antes. O Android pode solicitar autorização para instalar aplicativos dessa origem. Este APK serve para validação, não é uma distribuição de produção com identidade de assinatura permanente. APKs debug de runners diferentes podem ter assinaturas diferentes: uma atualização poderá exigir desinstalar a versão de teste anterior.
 
 Ao abrir:
 
@@ -63,4 +65,10 @@ Antes de considerar a versão pronta para distribuição, validar em aparelho re
 
 A verificação do APK exige alinhamento de 16 KB nos executáveis ARM64 principais, incluindo a biblioteca Rust. Entretanto, a inspeção dos arquivos internos do FFmpeg 0.18.1 encontrou cinco bibliotecas WebP ainda alinhadas a 4 KB (`libsharpyuv`, `libwebpdecoder`, `libwebp`, `libwebpdemux`, `libwebpmux`). A compatibilidade completa com aparelhos de 16 KB permanece pendente e não é garantida por este APK de teste. Corrigir essas bibliotecas de terceiros e validar no aparelho é uma etapa adicional; o alinhamento da biblioteca Rust, sozinho, não resolve essa dependência.
 
-O workflow Windows original continua separado e sem mudança no comportamento de publicação da `main`. A nova CI compila também o instalador em branches/PRs para detectar regressões, sem publicar releases desse build.
+O pipeline de Release agora reutiliza a verificação e as compilações Android/Windows, evitando builds independentes que publiquem arquivos de revisões diferentes. A `main` só muda mediante integração explícita; uma Release manual pode apontar para a revisão testada de uma feature branch sem fazer merge na `main`.
+
+## Atualização do motor
+
+As duas plataformas verificam a versão estável oficial do `yt-dlp` antes de iniciar as operações. O Android não usa um `.exe` Windows: atualiza o motor Python no armazenamento privado do aplicativo e mantém o runtime nativo do APK. O Windows usa o executável atualizado validado em vez de dar prioridade incondicional ao executável antigo empacotado.
+
+A atualização precisa de rede e do serviço upstream disponível. Falhas de consulta/download não significam que uma nova versão foi instalada; a versão de trabalho é preservada e a falha deve ser informada. Também não há garantia de que atualizar o extrator resolva todo HTTP 403: restrições do vídeo, do serviço ou da conexão podem continuar existindo. A validação final de extração/conversão deve usar conteúdo próprio/autorizado no aparelho.

@@ -13,6 +13,18 @@ def source(name):
 
 
 class SourceContract(unittest.TestCase):
+    def test_update_is_bounded_transactional_and_before_download(self):
+        service = source('DownloadService.kt')
+        self.assertIn('runtimeGate.run', service, 'No update/download exclusion gate')
+        self.assertLess(service.index('runtimeGate.run'), service.index('engine.execute('))
+        self.assertIn('AndroidRuntimeTransaction', service)
+        self.assertIn('updateResult.message', service, 'Fallback warning must persist through status/terminal success')
+        self.assertIn('timeoutMs', source('ProcessGroupRunner.kt'))
+        adapter = source('AndroidRuntimeTransaction.kt')
+        for item in ['60_000', '15_000', 'ATOMIC_MOVE', 'REPLACE_EXISTING', 'fd.sync()', '--version']:
+            self.assertIn(item, adapter)
+        self.assertIn('"--remote-components", "ejs:github"', source('AndroidEngine.kt'))
+
     def test_process_ownership_is_os_group_not_upstream_uuid(self):
         runner = source('ProcessGroupRunner.kt')
         self.assertIn('LAUNCH_SCRIPT', runner, 'No owned OS process-group runner')
@@ -80,7 +92,11 @@ class SourceContract(unittest.TestCase):
                          '"--audio-quality" to "0"', '"--restrict-filenames"',
                          '"--no-overwrites"', '"--socket-timeout" to "30"']:
             self.assertIn(expected, code)
-        self.assertNotIn('--remote-components', code)
+        # EJS permission is a fixed official-only engine flag, never caller-controlled policy.
+        adapter = source('AndroidEngine.kt')
+        self.assertIn('"--remote-components", "ejs:github"', adapter)
+        self.assertNotIn('youtube-ejs:dev', adapter)
+        self.assertNotIn('"--extractor-args"', code)
         self.assertIn('fun safeMp3Name', code)
         self.assertIn('fun onlyMp3', code)
         self.assertIn('canonicalFile.parentFile', code)
@@ -114,7 +130,10 @@ class SourceContract(unittest.TestCase):
                          'JobStore.cleanupDirectory', 'JobStore.release', 'stopSelf',
                          'postDelayed', 'JobStore.discardExport']:
             self.assertIn(expected, code)
-        self.assertNotIn('updateYoutubeDL(', code)
+        # The wrapper's destructive updater is intentionally NOT used; bounded staging is.
+        self.assertNotIn('YoutubeDL.updateYoutubeDL(', code)
+        self.assertIn('TransactionalRuntimeUpdater(', code)
+        self.assertIn('runtimeGate.run', code)
         manifest = (ROOT / 'android/src/main/AndroidManifest.xml').read_text()
         for expected in ['android.permission.FOREGROUND_SERVICE',
                          'android.permission.FOREGROUND_SERVICE_DATA_SYNC',

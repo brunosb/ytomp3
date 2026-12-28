@@ -22,6 +22,8 @@ internal object AndroidEngine {
         }
     }, listOf("/system/bin/toybox", "setsid"), "/system/bin/sh")
 
+    fun runtimePath(context: Context) = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+
     fun command(context: Context, directory: File, url: String): List<String> {
         val bin = File(context.applicationInfo.nativeLibraryDir)
         listOf("libpython.so", "libffmpeg.so", "libffprobe.so", "libqjs.so").forEach { name ->
@@ -29,7 +31,7 @@ internal object AndroidEngine {
                 "Missing native runtime $name. Reinstall an APK built with extracted native libraries."
             }
         }
-        val ytdlp = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+        val ytdlp = runtimePath(context)
         check(ytdlp.isFile) { "Bundled yt-dlp was not initialized." }
         val args = mutableListOf(File(bin, "libpython.so").absolutePath, ytdlp.absolutePath)
         DownloadPolicy.options(directory).forEach { (key, value) ->
@@ -37,6 +39,9 @@ internal object AndroidEngine {
             if (value != null) args.add(value)
         }
         args.addAll(listOf("--js-runtimes", "quickjs:${File(bin, "libqjs.so").absolutePath}",
+            // New zipapps may reject the native bundle's old EJS Python package.
+            // yt-dlp fetches its matching solver release and checks its pinned hashes.
+            "--remote-components", "ejs:github",
             "--ffmpeg-location", File(bin, "libffmpeg.so").absolutePath, "--", url))
         return args
     }

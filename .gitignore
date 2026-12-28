@@ -3,6 +3,10 @@ dist
 src-tauri/target
 src-tauri/bin/yt-dlp.exe
 src-tauri/bin/ffmpeg.exe
+src-tauri/bin/qjs.exe
+src-tauri/bin/yt-dlp.version
+src-tauri/bin/SHA2-256SUMS
+src-tauri/bin/SHA2-256SUMS.sig
 src-tauri/gen
 .gradle
 *.apk

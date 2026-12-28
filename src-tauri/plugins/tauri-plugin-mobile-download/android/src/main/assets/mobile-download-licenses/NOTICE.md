@@ -5,8 +5,8 @@ This plugin is provided without warranty. Library artifacts `io.github.junkfood0
 Included top-level license texts:
 
 - GPL-3.0.txt: youtubedl-android wrapper license.
-- yt-dlp-Unlicense.txt: yt-dlp source, pinned runtime version 2025.11.12, https://github.com/yt-dlp/yt-dlp/tree/2025.11.12 . The binary bundle also includes dependencies with their own licenses.
-- EJS-Unlicense.txt: yt-dlp-ejs 0.3.1, https://github.com/yt-dlp/ejs/tree/0.3.1 .
+- yt-dlp-Unlicense.txt: yt-dlp source; the initial APK bundle contains 2025.11.12, https://github.com/yt-dlp/yt-dlp/tree/2025.11.12 . Before user-initiated jobs, the plugin checks and may install the latest official stable Python zipapp. Its bundled dependencies have their own licenses; the bootstrap version is not the version necessarily executing later.
+- EJS-Unlicense.txt: initial bundled yt-dlp-ejs 0.3.1, https://github.com/yt-dlp/ejs/tree/0.3.1 . Updated yt-dlp zipapps may include a newer matching EJS, or fetch its hash-verified official solver via ejs:github. Review the exact upstream release notices when redistributing updated components.
 - Astring-MIT.txt: Astring 1.9.0, copyright David Bonnet, https://github.com/davidbonnet/astring/tree/v1.9.0 .
 - Meriyah-ISC.txt: Meriyah 6.1.4, copyright KFlash and contributors, https://github.com/meriyah/meriyah/tree/v6.1.4 .
 - QuickJS-MIT.txt: QuickJS, copyright Fabrice Bellard and Charlie Gordon, https://bellard.org/quickjs/ . Upstream wrapper bundles the native runtime; retain the exact binary's accompanying notices when publishing.

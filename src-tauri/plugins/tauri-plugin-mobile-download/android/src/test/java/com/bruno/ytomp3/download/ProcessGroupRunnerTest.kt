@@ -36,6 +36,24 @@ class ProcessGroupRunnerTest {
         } finally { if (engine.safeToClean) dir.deleteRecursively() }
     }
 
+    @Test fun updaterDeadlineReapsBeforeFallbackAndRetry() {
+        val dir = directory()
+        val engine = runner()
+        val start = System.nanoTime()
+        try {
+            try {
+                engine.execute(listOf("/bin/sleep", "60"), emptyMap(), dir,
+                    AtomicBoolean(false), timeoutMs = 200) { }
+                fail("Unbounded updater accepted")
+            } catch (error: java.io.IOException) {
+                assertTrue(error.message!!.contains("timed out"))
+            }
+            assertTrue("Deadline must include bounded cleanup", System.nanoTime() - start < 12_000_000_000L)
+            assertTrue("Cannot fall back before update process is gone", engine.safeToClean)
+            engine.execute(listOf("/bin/true"), emptyMap(), dir, AtomicBoolean(false)) { }
+        } finally { if (engine.safeToClean) dir.deleteRecursively() }
+    }
+
     @Test fun earlyCancellationNeverStartsPayload() {
         val dir = directory()
         val engine = runner()

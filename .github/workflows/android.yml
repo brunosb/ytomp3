@@ -2,16 +2,17 @@ name: Android APK and desktop regression
 
 on:
   push:
-    branches: [main, feat/android]
+    branches: [feat/android]
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: mobile-${{ github.ref }}
+  group: mobile-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -97,7 +98,6 @@ jobs:
 
   windows-regression:
     needs: verify
-    if: github.ref != 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -111,15 +111,28 @@ jobs:
       - name: Download Windows runtimes
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force src-tauri/bin | Out-Null
-          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile src-tauri/bin/yt-dlp.exe
+          python scripts/prepare-windows-tools.py
           Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
           Copy-Item (Get-ChildItem ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName src-tauri/bin/ffmpeg.exe
+      - run: npm run build:ui
+      - name: Test Windows updater and runtime selection
+        working-directory: src-tauri
+        run: cargo test --lib
       - run: npm run tauri:build
       - uses: actions/upload-artifact@v4
         with:
           name: YToMP3-Windows-regression
           path: src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-build-evidence
+          path: |
+            src-tauri/Cargo.lock
+            src-tauri/bin/yt-dlp.version
+            src-tauri/bin/SHA2-256SUMS
+            src-tauri/bin/SHA2-256SUMS.sig
           retention-days: 7

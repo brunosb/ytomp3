@@ -25,6 +25,7 @@ class DownloadService : Service() {
         const val CHANNEL = "mobile-download"
         private const val NOTIFICATION_ID = 4817
         private const val MAX_JOB_MS = 30L * 60L * 1000L
+        private val runtimeGate = RuntimeUpdateGate()
 
         fun ensureChannel(context: Context): NotificationManager {
             val manager = context.getSystemService(NotificationManager::class.java)
@@ -82,6 +83,7 @@ class DownloadService : Service() {
     private fun runJob(id: String, rawUrl: String, folder: String, startId: Int) {
         var stage = "Initialization"
         var success = false
+        var updateResult = RuntimeUpdateResult(null)
         val engine = AndroidEngine.runner()
         try {
             val url = DownloadPolicy.videoUrl(rawUrl)
@@ -91,37 +93,43 @@ class DownloadService : Service() {
             SafStorage.checkRunning(stopped)
             YoutubeDL.init(applicationContext)
             FFmpeg.init(applicationContext)
-            stage = "Download/conversion"
-            report(id, "Downloading audio…", null)
-            val command = AndroidEngine.command(this, directory, url)
-            val outputEvents = EngineOutput()
-            var lastReport = 0L
-            var lastPhase = ""
-            engine.execute(command, AndroidEngine.environment(this, directory), directory, stopped) { line ->
-                if (!stopped.get()) outputEvents.accept(line)?.let { event ->
-                    val now = SystemClock.elapsedRealtime()
-                    // Stage changes bypass throttling, so conversion immediately clears progress.
-                    if (event.message != lastPhase || now - lastReport >= 1000L) {
-                        lastReport = now
-                        lastPhase = event.message
-                        report(id, event.message, event.progress)
+            stage = "yt-dlp update"
+            val updater = TransactionalRuntimeUpdater(
+                AndroidRuntimeTransaction(applicationContext, directory, engine, stopped), stopped)
+            runtimeGate.run(stopped, updater, { report(id, it, null) }) { result ->
+                updateResult = result
+                stage = "Download/conversion"
+                report(id, updateResult.message("Downloading audio…"), null)
+                val command = AndroidEngine.command(this, directory, url)
+                val outputEvents = EngineOutput()
+                var lastReport = 0L
+                var lastPhase = ""
+                engine.execute(command, AndroidEngine.environment(this, directory), directory, stopped) { line ->
+                    if (!stopped.get()) outputEvents.accept(line)?.let { event ->
+                        val now = SystemClock.elapsedRealtime()
+                        // Stage changes bypass throttling, so conversion immediately clears progress.
+                        if (event.message != lastPhase || now - lastReport >= 1000L) {
+                            lastReport = now
+                            lastPhase = event.message
+                            report(id, updateResult.message(event.message), event.progress)
+                        }
                     }
                 }
+                SafStorage.checkRunning(stopped)
+                stage = "Folder export"
+                report(id, updateResult.message("Saving MP3 to selected folder…"), null)
+                val output = DownloadPolicy.onlyMp3(directory)
+                val name = SafStorage.export(this, id, tree, output, stopped)
+                SafStorage.checkRunning(stopped)
+                success = JobStore.finish(this, id, true, updateResult.message("Saved $name"))
             }
-            SafStorage.checkRunning(stopped)
-            stage = "Folder export"
-            report(id, "Saving MP3 to selected folder…", null)
-            val output = DownloadPolicy.onlyMp3(directory)
-            val name = SafStorage.export(this, id, tree, output, stopped)
-            SafStorage.checkRunning(stopped)
-            success = JobStore.finish(this, id, true, "Saved $name")
         } catch (error: Throwable) {
             val message = if (!engine.safeToClean)
                 "Engine termination could not be confirmed. Cache retained; new downloads blocked. Force-stop the app in Android settings before restarting."
                 else if (stopped.get() || error is InterruptedException) stopReason
                 else "$stage failed: ${(error.message ?: error.javaClass.simpleName).filter { !it.isISOControl() }.take(1000)}"
             // Catch linkage/initialization failures as well as extractor, network and provider errors.
-            try { JobStore.finish(this, id, false, message) } catch (_: Exception) { }
+            try { JobStore.finish(this, id, false, updateResult.message(message)) } catch (_: Exception) { }
         } finally {
             // Clear interruption only after the engine has unwound, so cleanup can close/delete files.
             Thread.interrupted()

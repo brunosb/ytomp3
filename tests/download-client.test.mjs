@@ -18,7 +18,7 @@ function makeClient(platform, responses = {}) {
 test('Android returns downloading rather than falsely announcing MP3 completion', async () => {
   const { client, calls } = makeClient('android', { 'plugin:mobile-download|download_mp3': 'job-1' })
   const status = await client.download(' https://youtu.be/owned-video ', 'content://provider/tree/Music')
-  assert.equal(status.state, 'downloading')
+  assert.deepEqual(status, { state: 'downloading', message: 'Baixando e convertendo para MP3...', progress: null })
   assert.deepEqual(calls, [['plugin:mobile-download|download_mp3', {
     url: 'https://youtu.be/owned-video', outputDir: 'content://provider/tree/Music',
   }]])
@@ -34,6 +34,39 @@ test('desktop keeps its original commands and waits for conversion to finish', a
     ['set_download_folder', { path: '/home/bruno/Music' }],
     ['download_mp3', { url: 'https://www.youtube.com/watch?v=owned', outputDir: '/home/bruno/Music' }],
   ])
+})
+
+test('desktop preserves the native success message including offline update warnings', async () => {
+  const message = '  Tudo pronto! O MP3 foi salvo. Aviso offline: atualização indisponível; versão instalada utilizada.  '
+  const { client, calls } = makeClient('desktop', { download_mp3: message })
+  assert.deepEqual(await client.download('https://youtu.be/owned', '/Music'), {
+    state: 'done', message, progress: null,
+  })
+  assert.deepEqual(calls, [['download_mp3', { url: 'https://youtu.be/owned', outputDir: '/Music' }]])
+})
+
+test('desktop uses a controlled fallback for empty or malformed native success values without coercion', async () => {
+  const privateValue = 'private-native-detail'
+  const hostile = {
+    get message() { throw new Error('native object properties must not be read') },
+    toString() { throw new Error('native objects must not be stringified') },
+    [Symbol.toPrimitive]() { throw new Error('native objects must not be coerced') },
+  }
+  for (const response of [undefined, null, '', ' \t\n', true, 42, ['unexpected'], { message: privateValue }, hostile]) {
+    const { client } = makeClient('desktop', { download_mp3: response })
+    assert.deepEqual(await client.download('https://youtu.be/owned', '/Music'), {
+      state: 'done', message: 'Tudo pronto! O MP3 foi salvo na pasta escolhida.', progress: null,
+    })
+  }
+})
+
+test('desktop native rejection retains its original error and warning', async () => {
+  const failure = new Error('Falha na conversão. Aviso offline: atualização indisponível.')
+  const client = createDownloadClient('desktop', {
+    invoke: async () => { throw failure },
+    chooseDesktopFolder: async () => null,
+  })
+  await assert.rejects(() => client.download('https://youtu.be/owned', '/Music'), error => error === failure)
 })
 
 test('cancelled desktop folder selection leaves settings unchanged', async () => {

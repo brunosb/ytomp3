@@ -17,6 +17,11 @@
     },
     "resources": [
       "bin/yt-dlp.exe",
+      "bin/yt-dlp.version",
+      "bin/SHA2-256SUMS",
+      "bin/SHA2-256SUMS.sig",
+      "bin/qjs.exe",
+      "licenses/QuickJS-NG-LICENSE",
       "bin/ffmpeg.exe",
       "icons/icon.ico"
     ]

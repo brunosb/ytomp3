@@ -2,6 +2,8 @@
 mod commands;
 #[cfg(not(target_os = "android"))]
 mod updater;
+#[cfg(not(target_os = "android"))]
+mod tool_updates;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

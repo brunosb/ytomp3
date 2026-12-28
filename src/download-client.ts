@@ -41,10 +41,16 @@ export function createDownloadClient(platform: 'android' | 'desktop', ports: Nat
         throw new Error('Informe uma URL válida do YouTube.')
       }
       if (!outputDir.trim()) throw new Error('Escolha uma pasta para salvar os arquivos.')
-      await ports.invoke<string>(command('download_mp3'), { url: url.trim(), outputDir })
+      const response = await ports.invoke<unknown>(command('download_mp3'), { url: url.trim(), outputDir })
       return mobile
         ? { state: 'downloading', message: 'Baixando e convertendo para MP3...', progress: null }
-        : { state: 'done', message: 'Tudo pronto! O MP3 foi salvo na pasta escolhida.', progress: null }
+        : {
+          state: 'done',
+          message: typeof response === 'string' && response.trim()
+            ? response
+            : 'Tudo pronto! O MP3 foi salvo na pasta escolhida.',
+          progress: null,
+        }
     },
     async chooseFolder(): Promise<string | null> {
       if (mobile) return ports.invoke<string | null>(command('choose_download_folder'))

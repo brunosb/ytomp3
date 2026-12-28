@@ -1,6 +1,20 @@
 # Local verification boundary
 
-No Java, kotlinc or cargo executable was present (`shutil.which` returned null for each). No SDK/JDK/Rust installation, Gradle resolution, native compilation, full AAR/native archive download or remote-media test was performed.
+## Latest-stable updater verification (December 28, 2026)
+
+The current SDK-free Python suite passes **22 tests** (4 updater helper/transport tests, 4 real harmless Linux process-protocol cases, 14 source guards). The helper tests execute the shipped Python asset with explicit release fixtures; they cover fresh checks on every job, unchanged live bytes, offline/checksum/digest/manifest/HTML/version/prerelease/tag rejection, size/socket timeout behavior and HTTPS redirect policy. No media requests occur.
+
+The actual `RuntimeUpdateGate.kt` and `RuntimeUpdateTest.kt` compiled/executed on JetBrains' Kotlin 2.2.21 service: **9 test methods passed**, with injected updater/transaction adapters, actual locks/threads/cancellation and real JUnit assertions. The playground blocks JUnit reflective discovery, so `tests/run_kotlin_checks.py --remote` directly invokes the same annotated methods and fails on any thrown assertion/exception. This uploads only those public SDK-independent Kotlin files; no Android code/native runtime/credentials/media URLs are submitted. No JDK/SDK/NDK is installed.
+
+RED evidence: the first helper test failed `No transactional Android updater`; new safety cases then failed for missing digest/ZIP/version validation. Kotlin first failed missing update types, then compiled and failed at runtime when offline errors were not handled. After implementation the full focused set passed. A separate executable negative control removed the lock **in the remote request only** and the serialization test failed `Updater ran while another download was active`, confirming that it detects replacement during an actual download section. Repository production code retained its lock.
+
+An official **release-engine-only** network check prepared the current stable `2026.12.12` portable zipapp (3,080,686 bytes), verified its official SHA-256 manifest/API digest, and executed host Python `--ignore-config --version`: exit 0, `2026.12.12`. Its fixture live file remained unchanged; the temporary candidate was deleted. This is NOT packaged Android Python/QuickJS/extraction evidence and does not establish an HTTP 403 fix.
+
+Added `ProcessGroupRunnerTest.updaterDeadlineReapsBeforeFallbackAndRetry` for the full remote Gradle/JVM run; this subprocess test remains unexecuted locally/in the restricted playground. See [UPDATE_DESIGN.md](UPDATE_DESIGN.md) for exact sources, timeouts, integrity/atomicity and remaining gates.
+
+## Historical initial implementation verification
+
+No Java, kotlinc or cargo executable was present during that original verification (`shutil.which` returned null for each). No SDK/JDK/Rust installation, Gradle resolution, native compilation, full AAR/native archive download or remote-media test was performed.
 
 ## Executed RED → GREEN source checks
 

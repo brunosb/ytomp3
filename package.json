@@ -1,6 +1,6 @@
 {
   "name": "ytomp3",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Baixe áudio do YouTube e converta para MP3.",
   "private": true,
   "type": "module",
