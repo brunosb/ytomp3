@@ -9,10 +9,10 @@ on:
         type: boolean
         default: false
       targets:
-        description: Platforms to build and validate (Android-only delivery must be explicitly selected)
+        description: Select changed platforms automatically, or explicitly validate selected platforms
         type: choice
-        default: both
-        options: [both, android]
+        default: auto
+        options: [auto, both, android, windows]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
   native:
     uses: ./.github/workflows/android.yml
     with:
-      targets: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'both' }}
+      targets: ${{ inputs.targets || 'auto' }}
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -41,15 +41,18 @@ jobs:
       cancel-in-progress: false
     if: >-
       needs.native.result == 'success' &&
+      needs.native.outputs.ready == 'true' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish == true))
     runs-on: ubuntu-latest
     env:
-      RELEASE_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'both' }}
+      RELEASE_TARGETS: ${{ needs.native.outputs.targets }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -57,8 +60,9 @@ jobs:
         with:
           name: YToMP3-Android-ARM64-release
           path: incoming/android
+        if: env.RELEASE_TARGETS == 'both' || env.RELEASE_TARGETS == 'android'
       - uses: actions/download-artifact@v4
-        if: env.RELEASE_TARGETS == 'both'
+        if: env.RELEASE_TARGETS == 'both' || env.RELEASE_TARGETS == 'windows'
         with:
           name: YToMP3-Windows-regression
           path: incoming/windows
@@ -70,12 +74,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
-          windows_args=()
-          if [[ "$RELEASE_TARGETS" == both ]]; then
-            windows_args=(--windows incoming/windows)
+          native_args=()
+          if [[ "$RELEASE_TARGETS" == both || "$RELEASE_TARGETS" == android ]]; then
+            native_args+=(--android incoming/android)
+          fi
+          if [[ "$RELEASE_TARGETS" == both || "$RELEASE_TARGETS" == windows ]]; then
+            native_args+=(--windows incoming/windows)
           fi
           python3 scripts/prepare-release.py --targets "$RELEASE_TARGETS" \
-          --android incoming/android "${windows_args[@]}" \
+          "${native_args[@]}" --run-id "$GITHUB_RUN_ID" \
           --output release-assets --version "$VERSION" --commit "$GITHUB_SHA"
       - name: Refuse replacing different source or retaining out-of-scope release assets
         env:
@@ -90,11 +97,11 @@ jobs:
           name: YToMP3 v${{ steps.version.outputs.version }}
           generate_release_notes: true
           body: |
-            ${{ env.RELEASE_TARGETS == 'android' && 'Escopo Android apenas — APK ARM64 release assinado. Windows adiado; o instalador anterior permanece na Release v0.1.2 sem alteração, e o Windows desta revisão não foi validado nem incluído.' || 'Escopo Android e Windows — instalador Windows e APK Android ARM64 release assinado da mesma revisão, após os testes e builds das duas plataformas.' }}
+            ${{ env.RELEASE_TARGETS == 'android' && 'Escopo selecionado: Android apenas. Windows adiado — não incluído nem validado nesta revisão.' || (env.RELEASE_TARGETS == 'windows' && 'Escopo selecionado: Windows apenas. Android adiado — nenhum APK incluído nem validação Android desta revisão.' || 'Escopo selecionado: Android e Windows — APK release assinado e instalador recém-compilados da mesma revisão, após todos os gates selecionados.') }}
+            Plataformas adiadas continuam nas [Releases anteriores](https://github.com/brunosb/ytomp3/releases), sem copiar, renomear ou relabelar arquivos antigos.
             O motor yt-dlp é consultado e atualizado automaticamente antes das operações.
 
-            Android: API 26+, APK release com assinatura permanente verificada; a migração de um APK debug exige desinstalar a versão anterior por diferença de assinatura.
-            A execução em aparelho físico continua pendente. Compatibilidade completa com páginas de 16 KB não é garantida devido às bibliotecas WebP do FFmpeg.
+            ${{ env.RELEASE_TARGETS != 'windows' && 'Android selecionado: API 26+, APK release com assinatura permanente verificada; migrar de debug exige desinstalar a versão anterior. O usuário confirmou o funcionamento do APK anterior no aparelho; isso não comprova todos os cenários desta revisão. Compatibilidade completa com páginas de 16 KB não é garantida pelas bibliotecas WebP do FFmpeg.' || 'Windows-only: esta Release não altera o APK anterior.' }}
           files: release-assets/*
           fail_on_unmatched_files: true
           draft: false

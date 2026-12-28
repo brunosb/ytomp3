@@ -1,185 +1,237 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
+const caller = read('../.github/workflows/build.yml')
+const native = read('../.github/workflows/android.yml')
+const job = (workflow, name) => workflow.split(new RegExp(`^  ${name}:\\n`, 'm'))[1]?.split(/^  [a-z][\w-]*:\n/m)[0]
+const steps = section => section.split(/^      - /m).slice(1)
+const gate = section => section.match(/^    if: (?!>-)(.+)$/m)?.[1] ?? section.match(/^    if: >-\n([\s\S]*?)^    (?:runs-on|needs):/m)?.[1].trim()
 
-test('release waits for one shared native pipeline and publishes selected targets at the tested SHA', () => {
-  const workflow = read('../.github/workflows/build.yml')
-  assert.match(workflow, /uses: \.\/\.github\/workflows\/android\.yml/)
-  assert.match(workflow, /needs: native/)
-  assert.match(workflow, /target_commitish: \$\{\{ github.sha \}\}/)
-  assert.match(workflow, /YToMP3-Android-ARM64-release/)
-  assert.match(workflow, /YToMP3-Windows-regression/)
-  assert.match(workflow, /scripts\/prepare-release.py/)
-  assert.match(workflow, /files: release-assets\/\*/)
-  assert.match(workflow, /fail_on_unmatched_files: true/)
-  assert.match(workflow, /draft: false/)
-  assert.match(workflow, /prerelease: false/)
-})
-
-test('APK-first is an explicit typed manual choice and only manual Android skips Windows', () => {
-  const caller = read('../.github/workflows/build.yml')
-  const native = read('../.github/workflows/android.yml')
+test('typed auto/both/android/windows choices resolve once from full event Git history', () => {
   for (const workflow of [caller, native]) {
-    assert.match(workflow, /targets:\n\s+description:[^\n]+\n\s+type: choice\n\s+default: both\n\s+options: \[both, android\]/)
+    assert.match(workflow, /targets:\n\s+description:[^\n]+\n\s+type: choice\n\s+default: auto\n\s+options: \[auto, both, android, windows\]/)
   }
-  assert.match(native, /workflow_call:\n\s+inputs:\n\s+targets:\n\s+type: string\n\s+default: both/)
-  assert.match(caller, /with:\n\s+targets: \$\{\{ github.event_name == 'workflow_dispatch' && inputs.targets \|\| 'both' \}\}/)
-  const windows = native.split(/^  windows-regression:\n/m)[1]
-  assert.match(windows, /if: github.event_name != 'workflow_dispatch' \|\| inputs.targets != 'android'/)
-  assert.match(windows, /needs: verify/)
-  assert.doesNotMatch(windows, /continue-on-error: true/)
-  const gate = windows.match(/^    if: (.+)$/m)[1]
-  const runWindows = new Function('github', 'inputs', `return (${gate})`)
-  // Exercise the actual workflow gate, including an automatic run with android input.
-  for (const [event, targets, shouldRun] of [
-    ['push', 'both', true], ['push', 'android', true], ['pull_request', 'android', true],
-    ['workflow_dispatch', undefined, true], ['workflow_dispatch', 'both', true],
-    ['workflow_dispatch', 'android', false], ['workflow_dispatch', 'invalid', true],
-  ]) {
-    assert.equal(runWindows({ event_name: event }, { targets }), shouldRun)
-  }
+  assert.match(native, /workflow_call:\n\s+inputs:\n\s+targets:\n\s+type: string\n\s+default: auto/)
+  assert.match(caller, /uses: \.\/\.github\/workflows\/android\.yml/)
+  assert.match(job(native, 'select'), /fetch-depth: 0/)
+  assert.match(job(native, 'select'), /scripts\/release-targets.py/)
+  assert.match(job(native, 'select'), /--event-path "\$GITHUB_EVENT_PATH"/)
+  assert.match(job(native, 'select'), /--head "\$SOURCE_SHA"/)
+  assert.match(job(native, 'select'), /--targets "\$REQUESTED_TARGETS"/)
+  assert.doesNotMatch(native, /HEAD\^|head\^|paths-ignore:|paths:/)
+  assert.match(native, /targets:\n\s+description:[^\n]+\n\s+value: \$\{\{ jobs.select.outputs.targets \}\}/)
 })
 
-test('selected-target publication still waits for native success and conditionally downloads Windows', () => {
-  const workflow = read('../.github/workflows/build.yml')
-  const publish = workflow.split(/^  publish:\n/m)[1]
-  assert.match(publish, /needs: native/)
-  assert.match(publish, /needs.native.result == 'success' &&/)
-  assert.match(publish, /RELEASE_TARGETS: \$\{\{ github.event_name == 'workflow_dispatch' && inputs.targets \|\| 'both' \}\}/)
-  const steps = publish.split(/^      - /m).slice(1)
-  const windows = steps.find(step => step.includes('name: YToMP3-Windows-regression'))
-  assert.match(windows, /if: env.RELEASE_TARGETS == 'both'/)
-  const android = steps.find(step => step.includes('name: YToMP3-Android-ARM64-release'))
-  assert.doesNotMatch(android, /if:/)
-  assert.match(publish, /--targets "\$RELEASE_TARGETS"/)
-  assert.match(publish, /if \[\[ "\$RELEASE_TARGETS" == both \]\]; then/)
-  assert.match(publish, /windows_args=\(--windows incoming\/windows\)/)
-  assert.match(publish, /Windows adiado[^\n]*v0\.1\.2[^\n]*não foi validado/)
-  assert.doesNotMatch(publish, /always\(\)|continue-on-error: true|releases\/download\/.*exe/)
-  const gate = publish.match(/^    if: >-\n([\s\S]*?)^    runs-on:/m)[1].trim()
-  const canPublish = new Function('needs', 'github', 'inputs', `return (${gate})`)
-  for (const targets of ['android', 'both']) {
-    for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
-      const needs = { native: { result } }
-      const manual = { event_name: 'workflow_dispatch', ref: 'refs/heads/feature' }
-      assert.equal(canPublish(needs, manual, { targets, publish: true }), result === 'success')
-      assert.equal(canPublish(needs, manual, { targets, publish: false }), false)
-      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/main' }, { targets }), result === 'success')
-      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/feature' }, { targets }), false)
+test('only selected native jobs run and PR never runs signed Android', () => {
+  const android = job(native, 'android')
+  const windows = job(native, 'windows-regression')
+  const runAndroid = new Function('needs', 'github', `return (${gate(android)})`)
+  const runWindows = new Function('needs', `return (${gate(windows)})`)
+  for (const targets of ['none', 'android', 'windows', 'both']) {
+    const needs = { select: { outputs: { android: String(['android', 'both'].includes(targets)), windows: String(['windows', 'both'].includes(targets)) } } }
+    for (const event_name of ['push', 'workflow_dispatch', 'pull_request']) {
+      assert.equal(runAndroid(needs, { event_name }), event_name !== 'pull_request' && ['android', 'both'].includes(targets))
+      assert.equal(runWindows(needs), ['windows', 'both'].includes(targets))
     }
   }
-  const native = read('../.github/workflows/android.yml')
-  const androidJob = native.split(/^  android:\n/m)[1].split(/^  windows-regression:\n/m)[0]
-  assert.match(androidJob, /needs: verify/)
-  assert.doesNotMatch(androidJob, /inputs.targets|continue-on-error: true/)
-  const verifyJob = native.split(/^  verify:\n/m)[1].split(/^  android:\n/m)[0]
-  assert.match(verifyJob, /npm test/)
-  assert.match(verifyJob, /python3 -m unittest discover -s tests/)
-  assert.match(verifyJob, /npm run build:ui/)
-})
-
-test('publication serializes across refs without serializing native builds across refs', () => {
-  const workflow = read('../.github/workflows/build.yml')
-  const publish = workflow.match(/^  publish:\n([\s\S]*)$/m)?.[1]
-  assert.ok(publish, 'publication must have its own job')
-  assert.match(publish, /^    concurrency:\n      group: release-publication\n      cancel-in-progress: false$/m,
-    'every ref must share one non-cancelling publication lock')
-  assert.match(workflow, /^concurrency:\n  group: release-\$\{\{ github.ref \}\}\n  cancel-in-progress: false$/m,
-    'workflow-level builds must remain independent across refs')
-  const native = workflow.split(/^  native:\n/m)[1]?.split(/^  publish:\n/m)[0]
-  assert.ok(native, 'native builds must remain a separate job')
-  assert.doesNotMatch(native, /concurrency:/,
-    'native builds must not acquire the publication lock')
-})
-
-test('tag verification is immediately before the publisher inside the serialized job', () => {
-  const workflow = read('../.github/workflows/build.yml')
-  const publish = workflow.match(/^  publish:\n([\s\S]*)$/m)?.[1]
-  assert.ok(publish, 'publication must have its own job')
-  const steps = publish.split(/^      - /m).slice(1)
-  const verification = steps.findIndex(step => step.includes('scripts/verify-release-target.py'))
-  const publisher = steps.findIndex(step => step.includes('uses: softprops/action-gh-release@v2'))
-  assert.notEqual(verification, -1, 'tag verification must run inside the publication job')
-  assert.equal(publisher, verification + 1, 'no step may separate tag verification from publication')
-  const guard = steps[verification]
-  assert.match(guard, /GITHUB_TOKEN: \$\{\{ github.token \}\}/,
-    'only the read-only release verification step receives the API token explicitly')
-  assert.match(guard, /--assets release-assets/,
-    'the existing tag guard must compare release assets against the exact staged names')
-  for (const step of steps.filter((_, index) => index !== verification)) {
-    assert.doesNotMatch(step, /GITHUB_TOKEN:|github\.token/)
+  for (const section of [android, windows]) {
+    assert.match(section, /needs: \[verify, select\]/)
+    assert.doesNotMatch(section, /continue-on-error|inputs.targets/)
+  }
+  // Pure verification must survive docs-only selection and run without signing secrets.
+  const verify = job(native, 'verify')
+  assert.doesNotMatch(verify, /if:|needs:|secrets\./)
+  for (const command of ['npm test', 'python3 -m unittest discover -s tests', 'npm run build:ui']) assert.ok(verify.includes(command))
+  for (const section of ['select', 'verify', 'android', 'windows-regression']) {
+    assert.match(job(native, section), /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/)
   }
 })
 
-test('feature validation never publishes automatically; publication is explicit or on main', () => {
-  const workflow = read('../.github/workflows/build.yml')
-  assert.match(workflow, /branches: \[main\]/)
-  assert.match(workflow, /publish:\s+description:[^\n]+\s+type: boolean\s+default: false/)
-  assert.match(workflow, /github.event_name == 'push'.*github.ref == 'refs\/heads\/main'/)
-  assert.match(workflow, /github.event_name == 'workflow_dispatch'.*inputs.publish == true/)
+test('completion gate executes exact success/skip truth table, not opposite-platform pass-through', t => {
+  const temp = mkdtempSync(join(tmpdir(), 'release-gate-'))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  const output = join(temp, 'output')
+  const ready = job(native, 'release-ready')
+  assert.ok(ready)
+  assert.match(ready, /if: always\(\)/)
+  assert.match(ready, /needs: \[select, verify, android, windows-regression\]/)
+  const script = ready.split('        run: |\n')[1].split('\n').map(line => line.slice(10)).join('\n')
+  for (const targets of ['android', 'windows', 'both', 'none', 'invalid']) {
+    for (const android of ['success', 'failure', 'cancelled', 'skipped']) {
+      for (const windows of ['success', 'failure', 'cancelled', 'skipped']) {
+        const expected = {
+          android: android === 'success' && windows === 'skipped',
+          windows: windows === 'success' && android === 'skipped',
+          both: android === 'success' && windows === 'success',
+          none: android === 'skipped' && windows === 'skipped',
+        }[targets] ?? false
+        writeFileSync(output, '')
+        const result = spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8', env: {
+          ...process.env, TARGETS: targets, SELECT_RESULT: 'success', VERIFY_RESULT: 'success',
+          ANDROID_RESULT: android, WINDOWS_RESULT: windows, GITHUB_OUTPUT: output, IS_PR: 'false',
+        } })
+        assert.equal(result.status === 0, expected, `${targets}: ${android}/${windows}: ${result.stderr}`)
+        if (expected) assert.match(readFileSync(output, 'utf8'), new RegExp(`ready=${targets !== 'none'}`))
+      }
+    }
+  }
+  for (const targets of ['android', 'windows', 'both', 'none', 'invalid']) {
+    for (const android of ['success', 'failure', 'cancelled', 'skipped']) {
+      for (const windows of ['success', 'failure', 'cancelled', 'skipped']) {
+        writeFileSync(output, '')
+        const result = spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8', env: { ...process.env,
+          TARGETS: targets, SELECT_RESULT: 'success', VERIFY_RESULT: 'success',
+          ANDROID_RESULT: android, WINDOWS_RESULT: windows, GITHUB_OUTPUT: output, IS_PR: 'true',
+        } })
+        const expected = targets !== 'invalid' && android === 'skipped' &&
+          windows === (['windows', 'both'].includes(targets) ? 'success' : 'skipped')
+        assert.equal(result.status === 0, expected, `PR ${targets}: ${android}/${windows}`)
+        if (expected) assert.match(readFileSync(output, 'utf8'), /ready=false/)
+      }
+    }
+  }
+  for (const [select, verify] of [['failure', 'success'], ['success', 'skipped'], ['cancelled', 'success']]) {
+    const result = spawnSync('bash', ['-e', '-c', script], { env: { ...process.env,
+      TARGETS: 'windows', SELECT_RESULT: select, VERIFY_RESULT: verify,
+      ANDROID_RESULT: 'skipped', WINDOWS_RESULT: 'success', GITHUB_OUTPUT: output, IS_PR: 'false' } })
+    assert.notEqual(result.status, 0)
+  }
 })
 
-test('native workflow is reusable, builds Windows on main, and does not duplicate main builds', () => {
-  const workflow = read('../.github/workflows/android.yml')
-  assert.match(workflow, /workflow_call:/)
-  assert.match(workflow, /branches: \[feat\/android\]/)
-  assert.doesNotMatch(workflow, /if: github.ref != 'refs\/heads\/main'/)
-  assert.match(workflow, /cargo test --lib/)
+test('publisher requires native success and explicit ready output; never publishes PR or none', () => {
+  const publish = job(caller, 'publish')
+  assert.match(publish, /needs: native/)
+  assert.match(publish, /needs.native.outputs.ready == 'true'/)
+  const canPublish = new Function('needs', 'github', 'inputs', `return (${gate(publish)})`)
+  for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
+    for (const ready of ['true', 'false', undefined]) {
+      const needs = { native: { result, outputs: { ready } } }
+      const eligible = result === 'success' && ready === 'true'
+      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/main' }, {}), eligible)
+      assert.equal(canPublish(needs, { event_name: 'workflow_dispatch' }, { publish: true }), eligible)
+      assert.equal(canPublish(needs, { event_name: 'workflow_dispatch' }, { publish: false }), false)
+      assert.equal(canPublish(needs, { event_name: 'pull_request' }, { publish: true }), false)
+      assert.equal(canPublish(needs, { event_name: 'push', ref: 'refs/heads/feature' }, {}), false)
+    }
+  }
+  assert.match(publish, /RELEASE_TARGETS: \$\{\{ needs.native.outputs.targets \}\}/)
+  const downloads = steps(publish).filter(step => step.includes('uses: actions/download-artifact@v4'))
+  assert.equal(downloads.length, 2)
+  for (const targets of ['android', 'windows', 'both']) {
+    for (const platform of ['Android', 'Windows']) {
+      const download = downloads.find(step => step.includes(`YToMP3-${platform}-`))
+      const condition = download.match(/^        if: (.+)$/m)[1]
+      const enabled = new Function('env', `return (${condition})`)({ RELEASE_TARGETS: targets })
+      assert.equal(enabled, targets === 'both' || targets === platform.toLowerCase())
+      assert.doesNotMatch(download, /run-id:|repository:|github-token:/)
+    }
+  }
+  assert.match(publish, /native_args\+=\(--android incoming\/android\)/)
+  assert.match(publish, /native_args\+=\(--windows incoming\/windows\)/)
+  assert.match(publish, /--targets "\$RELEASE_TARGETS"/)
+  assert.match(publish, /--run-id "\$GITHUB_RUN_ID"/)
+  assert.match(publish, /target_commitish: \$\{\{ github.sha \}\}/)
+  assert.match(publish, /tag_name: v\$\{\{ steps.version.outputs.version \}\}/)
+  assert.match(publish, /package.json/)
+  assert.match(publish, /files: release-assets\/\*/)
+  assert.match(publish, /fail_on_unmatched_files: true/)
+  assert.match(publish, /draft: false/)
+  assert.match(publish, /prerelease: false/)
+  assert.match(publish, /deferred|adiad/i)
+  assert.match(publish, /github.com\/brunosb\/ytomp3\/releases/)
+  assert.doesNotMatch(publish, /continue-on-error|releases\/download\//)
 })
 
-test('native release builds enforce the checked-in dependency lock', () => {
-  const workflow = read('../.github/workflows/android.yml')
-  assert.match(workflow, /cargo test --lib --locked/)
-  assert.match(workflow, /npm run tauri:build -- -- --locked/)
-  assert.match(workflow, /cargo fetch --locked --target aarch64-linux-android/)
-  assert.equal((workflow.match(/git diff --exit-code -- src-tauri\/Cargo.lock/g) ?? []).length, 2)
+test('publication retains its global non-cancelling lock and immediate tag/asset guard', () => {
+  const publish = job(caller, 'publish')
+  assert.match(publish, /^    concurrency:\n      group: release-publication\n      cancel-in-progress: false$/m)
+  assert.match(caller, /^concurrency:\n  group: release-\$\{\{ github.ref \}\}\n  cancel-in-progress: false$/m)
+  assert.doesNotMatch(job(caller, 'native'), /concurrency:/)
+  const list = steps(publish)
+  const guard = list.findIndex(step => step.includes('scripts/verify-release-target.py'))
+  const publisher = list.findIndex(step => step.includes('uses: softprops/action-gh-release@v2'))
+  assert.ok(guard >= 0)
+  assert.equal(publisher, guard + 1)
+  assert.match(list[guard], /GITHUB_TOKEN: \$\{\{ github.token \}\}/)
+  assert.match(list[guard], /--assets release-assets/)
+  for (const step of list.filter((_, index) => index !== guard)) assert.doesNotMatch(step, /GITHUB_TOKEN:|github\.token/)
 })
 
-test('only trusted non-PR Android jobs receive the four explicitly forwarded signing secrets', () => {
-  const native = read('../.github/workflows/android.yml')
-  const caller = read('../.github/workflows/build.yml')
+test('only trusted selected Android build receives four explicit signing secrets', () => {
   const names = ['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD']
   const declarations = native.split('  workflow_call:\n')[1]?.split(/^permissions:/m)[0]
-  assert.ok(declarations)
   for (const name of names) {
-    assert.match(declarations, new RegExp(`${name}:\\n\\s+required: true`))
+    assert.match(declarations, new RegExp(`${name}:\\n\\s+required: false`), 'Windows-only must not require signing secrets')
     assert.ok(caller.includes(name + ': ${{ secrets.' + name + ' }}'))
   }
   assert.doesNotMatch(caller, /secrets: inherit/)
-  const android = native.split(/^  android:\n/m)[1]?.split(/^  windows-regression:\n/m)[0]
-  assert.ok(android)
-  assert.match(android, /if: github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch'/)
-  const steps = android.split(/^      - /m).slice(1)
-  const signed = steps.find(step => step.includes('python3 scripts/build-android-release.py'))
-  assert.ok(signed)
+  const android = job(native, 'android')
+  const list = steps(android)
+  const signed = list.find(step => step.includes('python3 scripts/build-android-release.py'))
   for (const name of names) assert.ok(signed.includes('${{ secrets.' + name + ' }}'))
-  for (const step of steps.filter(step => step !== signed)) assert.doesNotMatch(step, /secrets\.ANDROID_/)
+  for (const step of list.filter(step => step !== signed)) assert.doesNotMatch(step, /secrets\.ANDROID_/)
   assert.match(android, /if: always\(\)[\s\S]*ytomp3-signing-/)
   assert.doesNotMatch(android, /echo[^\n]*ANDROID_KEY|GITHUB_ENV[^\n]*ANDROID_KEY/)
 })
 
-test('Android upload is release-only and follows pinned signature manifest and Kotlin gates', () => {
-  const native = read('../.github/workflows/android.yml')
-  const steps = native.split(/^      - /m).slice(1)
-  const verification = steps.findIndex(step => step.includes('python3 scripts/verify-android-release.py'))
-  const upload = steps.findIndex(step => step.includes('name: YToMP3-Android-ARM64-release'))
-  const kotlin = steps.findIndex(step => step.includes(':tauri-plugin-mobile-download:testDebugUnitTest'))
-  assert.ok(verification > kotlin && kotlin >= 0)
-  assert.ok(upload > verification)
-  assert.match(steps[verification], /--output verified-android --commit "\$GITHUB_SHA"/)
-  assert.match(steps[upload], /path: verified-android\/\*/)
-  assert.doesNotMatch(steps[upload], /if: always|outputs\/apk/)
+test('Android upload keeps all locked Kotlin/signature/native/ZIP-constructor barriers', () => {
+  const list = steps(job(native, 'android'))
+  const signature = list.findIndex(step => step.includes('python3 scripts/verify-android-release.py'))
+  const zip = list.findIndex(step => step.includes('scripts/verify-zip-extra-field-constructors.py'))
+  const upload = list.findIndex(step => step.includes('name: YToMP3-Android-ARM64-release'))
+  const kotlin = list.findIndex(step => step.includes(':tauri-plugin-mobile-download:testDebugUnitTest'))
+  assert.ok(signature > kotlin && kotlin >= 0 && zip > signature && upload > zip)
+  assert.match(list[signature], /--output verified-android --commit "\$GITHUB_SHA"/)
+  assert.match(list[upload], /if: success\(\) && steps.zip-extra-fields.outcome == 'success'/)
+  assert.match(list[upload], /path: verified-android\/\*/)
+  assert.doesNotMatch(list[upload], /if: always|outputs\/apk/)
   assert.doesNotMatch(native, /YToMP3-Android-ARM64-debug|npm run android:build:debug/)
-  assert.doesNotMatch(read('../.github/workflows/build.yml'), /arm64-debug\.apk|API 26\+, APK debug/)
+  assert.match(native, /cargo fetch --locked --target aarch64-linux-android/)
 })
 
-test('release version agrees across package and Tauri metadata', () => {
+test('Windows barriers remain mandatory and producer records exact source/run/hash after build', () => {
+  const windows = job(native, 'windows-regression')
+  assert.match(windows, /cargo test --lib --locked/)
+  assert.match(windows, /npm run tauri:build -- -- --locked/)
+  assert.equal((native.match(/git diff --exit-code -- src-tauri\/Cargo.lock/g) ?? []).length, 2)
+  const list = steps(windows)
+  const build = list.findIndex(step => step.includes('npm run tauri:build'))
+  const receipt = list.findIndex(step => step.includes('--record-windows'))
+  const upload = list.findIndex(step => step.includes('name: YToMP3-Windows-regression'))
+  assert.ok(build >= 0 && receipt > build && upload > receipt)
+  assert.match(list[receipt], /--commit "\$env:SOURCE_SHA"/)
+  assert.match(list[receipt], /SOURCE_SHA: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/)
+  assert.match(list[receipt], /--run-id "\$env:GITHUB_RUN_ID"/)
+  assert.match(list[upload], /windows-build.json/)
+  assert.match(list[upload], /nsis\/\*.exe/)
+})
+
+test('feature validation does not publish or duplicate main; versions stay synchronized', () => {
+  assert.match(caller, /branches: \[main\]/)
+  assert.match(caller, /publish:\s+description:[^\n]+\s+type: boolean\s+default: false/)
+  assert.match(native, /branches: \[feat\/android\]/)
+  assert.match(native, /pull_request:/)
   const pkg = JSON.parse(read('../package.json'))
   const lock = JSON.parse(read('../package-lock.json'))
   const config = JSON.parse(read('../src-tauri/tauri.conf.json'))
   assert.equal(lock.version, pkg.version)
   assert.equal(lock.packages[''].version, pkg.version)
   assert.equal(config.version, pkg.version)
+})
+
+test('docs describe automatic scopes, semantic version filtering, and pending main authorization', () => {
+  for (const path of ['../README.md', '../docs/ANDROID.md']) {
+    const text = read(path)
+    assert.match(text, /targets=auto/)
+    assert.match(text, /targets=windows/)
+    assert.match(text, /version-only/)
+    assert.match(text, /0\.1\.5/)
+    assert.match(text, /autoriza[çc][ãa]o.*main|main.*autoriza[çc][ãa]o/i)
+    assert.doesNotMatch(text, /main.*sempre usam `both`|targets=both.*por padrão|execução em aparelho físico.*pendente/i)
+  }
 })

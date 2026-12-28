@@ -8,24 +8,31 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: Platforms to build and validate (Android-only delivery must be explicitly selected)
+        description: Select changed platforms automatically, or explicitly validate selected platforms
         type: choice
-        default: both
-        options: [both, android]
+        default: auto
+        options: [auto, both, android, windows]
   workflow_call:
     inputs:
       targets:
         type: string
-        default: both
+        default: auto
+    outputs:
+      targets:
+        description: Resolved native platform scope
+        value: ${{ jobs.select.outputs.targets }}
+      ready:
+        description: Every selected native job completed successfully
+        value: ${{ jobs.release-ready.outputs.ready }}
     secrets:
       ANDROID_KEYSTORE_BASE64:
-        required: true
+        required: false
       ANDROID_KEYSTORE_PASSWORD:
-        required: true
+        required: false
       ANDROID_KEY_ALIAS:
-        required: true
+        required: false
       ANDROID_KEY_PASSWORD:
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -35,11 +42,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+      android: ${{ steps.targets.outputs.android }}
+      windows: ${{ steps.targets.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Resolve exact event source range and native targets
+        id: targets
+        env:
+          REQUESTED_TARGETS: ${{ inputs.targets || 'auto' }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: >-
+          python3 scripts/release-targets.py --event-name "$GITHUB_EVENT_NAME"
+          --event-path "$GITHUB_EVENT_PATH" --head "$SOURCE_SHA" --targets "$REQUESTED_TARGETS"
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -51,9 +80,9 @@ jobs:
       - run: npm run build:ui
 
   android:
-    # PRs (including forks) run contract/Windows checks but never receive a release key.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: verify
+    # PRs never run this signing job, even when Android changes are selected.
+    if: needs.select.outputs.android == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [verify, select]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -62,6 +91,8 @@ jobs:
       GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -148,13 +179,14 @@ jobs:
           retention-days: 7
 
   windows-regression:
-    # Automatic/default runs retain Windows gates; only explicit manual APK-first skips them.
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'android'
-    needs: verify
+    if: needs.select.outputs.windows == 'true'
+    needs: [verify, select]
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -175,10 +207,19 @@ jobs:
       - run: npm run tauri:build -- -- --locked
       - name: Require unchanged Windows dependency lock
         run: git diff --exit-code -- src-tauri/Cargo.lock
+      - name: Record exact Windows build source, version, run and bytes
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          python scripts/prepare-release.py --record-windows --windows src-tauri/target/release/bundle/nsis --version "$version" --commit "$env:SOURCE_SHA" --run-id "$env:GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v4
         with:
           name: YToMP3-Windows-regression
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/windows-build.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -191,3 +232,51 @@ jobs:
             src-tauri/bin/SHA2-256SUMS
             src-tauri/bin/SHA2-256SUMS.sig
           retention-days: 7
+
+  release-ready:
+    # A skipped selected platform is NOT a passing native validation.
+    if: always()
+    needs: [select, verify, android, windows-regression]
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+    steps:
+      - name: Require success from every selected native job
+        id: gate
+        env:
+          SELECT_RESULT: ${{ needs.select.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          WINDOWS_RESULT: ${{ needs.windows-regression.result }}
+          TARGETS: ${{ needs.select.outputs.targets }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          [[ "$SELECT_RESULT" == success && "$VERIFY_RESULT" == success ]]
+          case "$TARGETS" in
+            both|android|windows|none) ;;
+            *) echo 'Invalid resolved release scope' >&2; exit 1 ;;
+          esac
+          # PR validation intentionally has no signed Android evidence or release readiness.
+          if [[ "${IS_PR:-false}" == true ]]; then
+            [[ "$ANDROID_RESULT" == skipped ]]
+            if [[ "$TARGETS" == windows || "$TARGETS" == both ]]; then
+              [[ "$WINDOWS_RESULT" == success ]]
+            else
+              [[ "$WINDOWS_RESULT" == skipped ]]
+            fi
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$TARGETS" in
+            both) [[ "$ANDROID_RESULT" == success && "$WINDOWS_RESULT" == success ]] ;;
+            android) [[ "$ANDROID_RESULT" == success && "$WINDOWS_RESULT" == skipped ]] ;;
+            windows) [[ "$WINDOWS_RESULT" == success && "$ANDROID_RESULT" == skipped ]] ;;
+            none) [[ "$ANDROID_RESULT" == skipped && "$WINDOWS_RESULT" == skipped ]] ;;
+            *) echo 'Invalid resolved release scope' >&2; exit 1 ;;
+          esac
+          if [[ "$TARGETS" == none ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi

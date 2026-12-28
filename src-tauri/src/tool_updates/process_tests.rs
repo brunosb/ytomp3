@@ -82,6 +82,62 @@ fn separate_lease_probe(root: &Path) -> String {
 }
 
 #[test]
+fn ordinary_short_commands_repeatedly_capture_stdout_and_stderr() {
+    for iteration in 0..32 {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C", "echo ordinary-stdout&echo ordinary-stderr 1>&2"]);
+        let output = process::run(&mut command, Duration::from_secs(5), 4096)
+            .unwrap_or_else(|error| panic!("iteration {iteration}: {error}"));
+        assert!(output.status.success(), "iteration {iteration}: {}", output.status);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ordinary-stdout");
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "ordinary-stderr");
+    }
+}
+
+#[test]
+fn ordinary_command_deadline_does_not_quarantine_lease_or_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Lease::acquire(dir.path(), Duration::ZERO).unwrap();
+    let mut command = Command::new("cmd.exe");
+    command.args(["/D", "/C", "ping -n 10 127.0.0.1 >NUL"]);
+    let start = Instant::now();
+    let error = process::run(&mut command, Duration::from_millis(100), 4096).unwrap_err();
+    assert!(error.contains("tempo"), "{error}");
+    assert!(!error.contains("bloqueio foi preservado"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    lease.check().unwrap();
+    let mut next = Command::new("cmd.exe");
+    next.args(["/D", "/C", "echo after-deadline"]);
+    let output = process::run(&mut next, Duration::from_secs(5), 4096).unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "after-deadline");
+    drop(lease);
+    assert_eq!(separate_lease_probe(dir.path()), "acquired");
+}
+
+#[test]
+fn ordinary_command_reuse_resets_suspended_flag_for_direct_spawn() {
+    let mut command = Command::new("cmd.exe");
+    command.args(["/D", "/C", "echo reused-command"]);
+    for _ in 0..8 {
+        let output = process::run(&mut command, Duration::from_secs(5), 4096).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "reused-command");
+    }
+    // A caller reusing Command outside run() must not get an unresumed child.
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() { assert!(status.success()); break; }
+        if start.elapsed() >= Duration::from_secs(5) {
+            child.kill().unwrap();
+            panic!("reused Command retained CREATE_SUSPENDED");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn suspended_primary_thread_closes_fast_descendant_assignment_gap() {
     let dir = tempfile::tempdir().unwrap();
     let lease = Lease::acquire(dir.path(), Duration::ZERO).unwrap();

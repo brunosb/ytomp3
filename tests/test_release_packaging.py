@@ -34,15 +34,23 @@ class ReleasePackagingTests(unittest.TestCase):
                             minimum_api=26, package_id='com.bruno.ytomp3', version_name='0.1.3', version_code=1003,
                             sha256=hashlib.sha256(self.apk.read_bytes()).hexdigest())
         self.write_receipt()
-        (self.windows / 'YToMP3_0.1.3_x64-setup.exe').write_bytes(b'explicit-test-fixture-not-an-executable')
+        exe = self.windows / 'YToMP3_0.1.3_x64-setup.exe'
+        exe.write_bytes(b'explicit-test-fixture-not-an-executable')
+        self.windows_receipt = dict(version='0.1.3', source_commit='a' * 40, run_id='12345',
+                                    filename=exe.name, sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+        self.write_windows_receipt()
+
+    def write_windows_receipt(self):
+        (self.windows / 'windows-build.json').write_text(json.dumps(self.windows_receipt))
 
     def write_receipt(self):
         (self.android / 'android-verification.json').write_text(json.dumps(self.receipt))
 
     def package(self, version='0.1.3', commit='a' * 40, targets='both'):
-        windows = self.windows if targets == 'both' else None
-        return self.module.prepare(self.android, windows, self.output, version, commit,
-                                   certificate=self.pin, targets=targets)
+        windows = self.windows if targets != 'android' else None
+        android = self.android if targets != 'windows' else None
+        return self.module.prepare(android, windows, self.output, version, commit,
+                                   certificate=self.pin, targets=targets, run_id='12345')
 
     def test_prepares_both_targets_and_manifest_with_exact_hashes(self):
         manifest = self.package()
@@ -82,6 +90,83 @@ class ReleasePackagingTests(unittest.TestCase):
         self.assertEqual((self.output / 'SHA256SUMS.txt').read_text(),
                          f'{manifest["sha256"][self.apk.name]}  {self.apk.name}\n')
 
+    def test_windows_only_needs_no_android_pin_or_receipt_and_declares_deferred_scope(self):
+        exe = self.windows / 'YToMP3_0.1.3_x64-setup.exe'
+        receipt = {'version': '0.1.3', 'source_commit': 'a' * 40, 'run_id': '12345',
+                   'filename': exe.name, 'sha256': hashlib.sha256(exe.read_bytes()).hexdigest()}
+        (self.windows / 'windows-build.json').write_text(json.dumps(receipt))
+        self.pin.unlink()
+        self.apk.unlink()
+        manifest = self.module.prepare(None, self.windows, self.output, '0.1.3', 'a' * 40,
+                                       certificate=self.pin, targets='windows', run_id='12345')
+        self.assertEqual(manifest['platforms'], ['windows'])
+        self.assertEqual(manifest['android'], {'status': 'deferred', 'included': False, 'tested': False})
+        self.assertNotIn('certificate_sha256', json.dumps(manifest))
+        self.assertEqual(set(path.name for path in self.output.iterdir()),
+                         {exe.name, 'build-info.json', 'SHA256SUMS.txt'})
+        self.assertEqual(manifest['sha256'], {exe.name: receipt['sha256']})
+        self.assertEqual(manifest['deferred_platforms'], ['android'])
+        self.assertIn('/releases', manifest['previous_releases'])
+
+    def test_windows_only_rejects_android_input(self):
+        with self.assertRaisesRegex(ValueError, 'Android'):
+            self.module.prepare(self.android, self.windows, self.output, '0.1.3', 'a' * 40,
+                                targets='windows', run_id='12345')
+        self.assertFalse(self.output.exists())
+
+    def test_windows_receipt_must_match_version_source_run_filename_and_bytes(self):
+        original = dict(self.windows_receipt)
+        for field, value in [('version', '0.1.2'), ('source_commit', 'b' * 40), ('run_id', '999'),
+                             ('filename', 'old.exe'), ('sha256', '0' * 64), ('run_id', 12345)]:
+            self.windows_receipt = dict(original, **{field: value})
+            self.write_windows_receipt()
+            for targets in ['both', 'windows']:
+                with self.subTest(field=field, targets=targets), self.assertRaisesRegex(ValueError, 'Windows'):
+                    self.package(targets=targets)
+                self.assertFalse(self.output.exists())
+        self.windows_receipt = original
+        self.write_windows_receipt()
+        (self.windows / original['filename']).write_bytes(b'changed-exe')
+        for targets in ['both', 'windows']:
+            with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, 'Windows'):
+                self.package(targets=targets)
+            self.assertFalse(self.output.exists())
+
+    def test_missing_windows_receipt_rejected_and_no_same_run_identity_rejected(self):
+        (self.windows / 'windows-build.json').unlink()
+        for targets in ['both', 'windows']:
+            with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, 'exactly one'):
+                self.package(targets=targets)
+        self.write_windows_receipt()
+        with self.assertRaisesRegex(ValueError, 'run'):
+            self.module.prepare(None, self.windows, self.output, '0.1.3', 'a' * 40, targets='windows')
+
+    def test_windows_producer_cli_records_exact_built_bytes_and_refuses_overwrite(self):
+        (self.windows / 'windows-build.json').unlink()
+        command = [sys.executable, str(ROOT / 'scripts/prepare-release.py'), '--record-windows',
+                   '--windows', str(self.windows), '--version', '0.1.3', '--commit', 'a' * 40,
+                   '--run-id', '12345']
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), self.windows_receipt)
+        self.assertEqual(json.loads((self.windows / 'windows-build.json').read_text()), self.windows_receipt)
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_windows_copy_and_source_mutation_remove_partial_staging(self):
+        original = self.module.shutil.copyfile
+        exe = self.windows / self.windows_receipt['filename']
+        content = exe.read_bytes()
+        for mutate_source in [False, True]:
+            exe.write_bytes(content)
+            def corrupt(source, target):
+                original(source, target)
+                if source == exe:
+                    (source if mutate_source else target).write_bytes(b'corrupted')
+            with mock.patch.object(self.module.shutil, 'copyfile', side_effect=corrupt):
+                with self.assertRaisesRegex(ValueError, 'Windows'):
+                    self.package(targets='windows')
+            self.assertFalse(self.output.exists())
+
     def test_missing_android_fails_both_modes_without_creating_release(self):
         self.apk.unlink()
         for targets in ['both', 'android']:
@@ -103,19 +188,24 @@ class ReleasePackagingTests(unittest.TestCase):
                                         certificate=self.pin, targets=targets)
                 self.assertFalse(self.output.exists())
 
-    def test_cli_android_and_default_both_package_only_the_selected_fixture_bytes(self):
-        for targets in ['android', 'both']:
+    def test_cli_all_scopes_package_only_the_selected_fixture_bytes(self):
+        for targets in ['android', 'windows', 'both']:
             output = self.root / f'cli-{targets}'
             command = [sys.executable, str(ROOT / 'scripts/prepare-release.py'),
-                       '--android', str(self.android), '--output', str(output),
-                       '--version', '0.1.3', '--commit', 'a' * 40, '--certificate', str(self.pin)]
-            command += ['--targets', 'android'] if targets == 'android' else ['--windows', str(self.windows)]
+                       '--output', str(output),
+                       '--version', '0.1.3', '--commit', 'a' * 40, '--certificate', str(self.pin), '--run-id', '12345']
+            if targets != 'windows':
+                command += ['--android', str(self.android)]
+            if targets != 'android':
+                command += ['--windows', str(self.windows)]
+            if targets != 'both':
+                command += ['--targets', targets]
             with self.subTest(targets=targets):
                 result = subprocess.run(command, check=True, capture_output=True, text=True)
                 manifest = json.loads(result.stdout)
                 self.assertEqual(manifest, json.loads((output / 'build-info.json').read_text()))
                 self.assertEqual(manifest['source_commit'], 'a' * 40)
-                self.assertEqual(len(list(output.iterdir())), 3 if targets == 'android' else 4)
+                self.assertEqual(len(list(output.iterdir())), 4 if targets == 'both' else 3)
                 for name, digest in manifest['sha256'].items():
                     self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
 

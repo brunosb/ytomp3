@@ -289,9 +289,9 @@ pub(super) fn run(command: &mut Command, timeout: Duration, limit: u64) -> Resul
         .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?));
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        use windows_sys::Win32::System::Threading::{DETACHED_PROCESS, CREATE_SUSPENDED};
         // The retained primary thread is resumed only AFTER job assignment.
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        command.creation_flags(DETACHED_PROCESS | CREATE_SUSPENDED);
     }
     #[cfg(unix)] {
         use std::os::unix::process::CommandExt;
@@ -302,7 +302,7 @@ pub(super) fn run(command: &mut Command, timeout: Duration, limit: u64) -> Resul
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         // Do not leave a reusable Command configured to create an unresumed child.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
     }
     let child = spawned.map_err(|e| format!("Não foi possível iniciar o componente: {e}"))?;
     let mut owned = OwnedChild { inner: Some(ProcessOwner {
